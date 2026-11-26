@@ -205,13 +205,23 @@ Turn on with `lanes project auto ffft --on` (needs the project's repo path). Fro
 What a run does (the brief is in `src/brief.ts`, `agentBrief`):
 
 1. **Triage** (read-only). **pointed**: a specific fix or small upgrade inside existing code. **structural**: model or persisted-state changes, contract changes, new screens or flows, redesigns, open product questions, or anything unsure. It retitles the card and logs the verdict and root cause.
-2. **Structural:** it writes a spec, asks its questions on the card with defaults, moves the card to Spec for Hari, and changes no code.
+2. **Structural:** Spec and Design aren't gates. It writes the spec (Spec), does a read-only design pass with an HTML mockup for UX changes (Design), puts its questions on the card with defaults, and stops in **Decisions**. It changes no code.
 3. **Pointed:**
    - It waits for a free build lane (`scripts/lane_ready.sh`) and claims it with an `item/lanes-<id>-…` branch.
    - It fixes and tests through `./build.sh` / `./run_ui_test.sh` (machine-wide build lock), rebases, and pushes to `main`.
    - It hands the lane back clean.
    - It runs `push_to_testflight.py` only if nothing else is in flight: no other active card in Design–Approved, no other agent running, nobody on the build lock, no busy lane, and the primary checkout clean on `main`. Otherwise it moves the card to **On main** ("rides with the next TestFlight push").
    - If it gets stuck, it commits to its branch, hands the lane back, asks on the card, sets "Blocked: …" and ends.
+
+**Hari's gates are Decisions and Evidence.** When you move a card an agent owns, or comment on it, Lanes resumes that card's own session (`claude -p --resume <session>`) with what you did:
+- **Decisions → Building:** it builds it in a lane with your answers applied, publishes evidence, and moves it to Evidence.
+- **Evidence → Approved:** it lands it on `main`, then pushes to TestFlight or parks it in On main, under the same rule as pointed fixes.
+- **Evidence → Building with a comment:** it reworks and returns it to Evidence.
+- **A comment on its own:** it's your instruction for that card.
+
+A resume waits if the card's previous run is still going. "Waiting on you" on the board lists every card with an open question, a "Blocked:" status, or a card sitting in Decisions or Evidence.
+
+**Guardrails.** Every run gets a permission rule that denies file edits inside the project's repo path (the primary checkout other sessions share), and its brief says triage and design are read-only. All code changes happen in a claimed build lane. Runs launch fully detached (own session, parent re-homed to launchd), so nothing that stops Lanes can kill them.
 
 Mechanics:
 - **Limits:** at most 2 runs at once (`LANES_AGENT_MAX`), each capped at 4 h (`LANES_AGENT_MAX_HOURS`).
