@@ -1,0 +1,373 @@
+// Lanes web UI. Plain JS, no build step. Every write is sent as actor=human.
+"use strict";
+
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} },
+};
+
+const state = { projects: [], project: null, cards: [], lane: null, cardId: null, card: null };
+
+// ---------- api ----------
+async function api(method, path, data) {
+  const headers = { "x-lanes-actor": "human" };
+  const token = store.get("lanes-token");
+  if (token) headers.authorization = `Bearer ${token}`;
+  if (data !== undefined) headers["content-type"] = "application/json";
+  const res = await fetch(path, { method, headers, body: data === undefined ? undefined : JSON.stringify(data) });
+  if (res.status === 401) { showTokenGate(); throw new Error("unauthorized"); }
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) { toast(out.error || `HTTP ${res.status}`); throw new Error(out.error); }
+  return out;
+}
+
+function toast(msg) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.hidden = false;
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => (t.hidden = true), 2600);
+}
+
+function showTokenGate() {
+  if ($(".token-gate")) return;
+  $("#lanepicker").innerHTML = "";
+  $("#board").innerHTML = `
+    <form class="token-gate">
+      <h2>Token required</h2>
+      <p>This Lanes server was started with <code>LANES_TOKEN</code>. Enter it once; it's kept in this browser.</p>
+      <input name="token" type="password" autocomplete="off" autocapitalize="off" placeholder="LANES_TOKEN" required>
+      <button class="btn primary" type="submit">Save</button>
+    </form>`;
+  $(".token-gate").onsubmit = (e) => {
+    e.preventDefault();
+    store.set("lanes-token", new FormData(e.target).get("token").trim());
+    location.reload();
+  };
+}
+
+// ---------- time ----------
+function ago(iso) {
+  const s = (Date.now() - new Date(iso).getTime()) / 1000;
+  if (s < 45) return "just now";
+  if (s < 3600) return `${Math.round(s / 60)}m ago`;
+  if (s < 86400) return `${Math.round(s / 3600)}h ago`;
+  if (s < 86400 * 7) return `${Math.round(s / 86400)}d ago`;
+  return new Date(iso).toLocaleDateString();
+}
+
+// ---------- routing: #/<project>[/<cardId>] ----------
+function parseHash() {
+  const [, p, c] = location.hash.match(/^#\/([^/]*)\/?(\d+)?/) || [];
+  return { project: p ? decodeURIComponent(p) : null, cardId: c ? Number(c) : null };
+}
+function go(project, cardId) {
+  const h = `#/${encodeURIComponent(project ?? "")}${cardId ? "/" + cardId : ""}`;
+  if (location.hash !== h) location.hash = h;
+  else route();
+}
+
+async function route() {
+  const { project, cardId } = parseHash();
+  if (!state.projects.length) state.projects = await api("GET", "/api/projects");
+  const p = state.projects.find((x) => x.name === project) || state.projects.find((x) => x.name === store.get("lanes-project")) || state.projects[0];
+  if (p && p.name !== project) return go(p.name, cardId);
+  const changed = state.project?.name !== p?.name;
+  state.project = p || null;
+  if (p) store.set("lanes-project", p.name);
+  renderProjectPicker();
+  if (changed || !state.cards.length) await loadBoard();
+  state.cardId = cardId;
+  if (cardId) await loadCard(); else closeSheet();
+}
+
+// ---------- board ----------
+async function loadBoard() {
+  if (!state.project) { renderBoard(); return; }
+  state.cards = await api("GET", `/api/cards?project=${encodeURIComponent(state.project.name)}`);
+  const saved = store.get(`lanes-lane:${state.project.name}`);
+  if (!state.lane || !state.project.lanes.includes(state.lane)) {
+    state.lane = state.project.lanes.includes(saved) ? saved : firstBusyLane();
+  }
+  renderBoard();
+}
+function firstBusyLane() {
+  const lanes = state.project.lanes;
+  return lanes.find((l) => state.cards.some((c) => c.lane === l && c.open_questions)) || lanes.find((l) => state.cards.some((c) => c.lane === l)) || lanes[0];
+}
+
+function renderProjectPicker() {
+  const sel = $("#project");
+  sel.innerHTML = state.projects.map((p) => `<option ${p.name === state.project?.name ? "selected" : ""}>${esc(p.name)}</option>`).join("");
+  sel.hidden = !state.projects.length;
+}
+
+function setLane(lane, scroll = true) {
+  state.lane = lane;
+  store.set(`lanes-lane:${state.project.name}`, lane);
+  renderBoard();
+  if (scroll) $(`#lanepicker button[data-lane="${CSS.escape(lane)}"]`)?.scrollIntoView({ inline: "center", block: "nearest", behavior: "smooth" });
+}
+
+function cardHTML(c) {
+  return `<a class="card" href="#/${encodeURIComponent(state.project.name)}/${c.id}" draggable="true" data-id="${c.id}">
+    <div class="t"><span>${esc(c.title)}</span>${c.open_questions ? `<span class="badge">${c.open_questions} question${c.open_questions > 1 ? "s" : ""}</span>` : ""}</div>
+    ${c.status ? `<div class="status">${esc(c.status)}</div>` : ""}
+    <div class="meta"><span class="chip">${esc(c.lane)}</span><span>#${c.id}</span><span>${ago(c.updated_at)}</span></div>
+  </a>`;
+}
+
+function renderBoard() {
+  const board = $("#board");
+  const picker = $("#lanepicker");
+  if (!state.project) {
+    picker.innerHTML = "";
+    board.innerHTML = `<div class="welcome"><h2>No projects yet</h2>
+      <p>Create a card from a Claude session and its project appears here:</p>
+      <p><code>lanes card create --project ffft --title "First card" --lane Spec</code></p></div>`;
+    return;
+  }
+  const lanes = state.project.lanes;
+  const by = Object.fromEntries(lanes.map((l) => [l, []]));
+  for (const c of state.cards) (by[c.lane] ||= []).push(c);
+  picker.innerHTML = lanes
+    .map((l) => {
+      const q = by[l].some((c) => c.open_questions);
+      return `<button data-lane="${esc(l)}" aria-current="${l === state.lane}">${esc(l)}<span class="n">${by[l].length}</span>${q ? '<span class="qdot" title="Open questions"></span>' : ""}</button>`;
+    })
+    .join("");
+  board.innerHTML = lanes
+    .map((l) => `<section class="lane-col ${l === state.lane ? "current" : ""}" data-lane="${esc(l)}">
+      <h2><span>${esc(l)}</span><span>${by[l].length}</span></h2>
+      <div class="cards" data-lane="${esc(l)}">${by[l].map(cardHTML).join("") || `<div class="empty">Nothing in ${esc(l)}</div>`}</div>
+    </section>`)
+    .join("");
+}
+
+// lane picker + swipe between lanes on phones
+$("#lanepicker").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-lane]");
+  if (b) setLane(b.dataset.lane);
+});
+{
+  let x0 = 0, y0 = 0, t0 = 0;
+  const board = $("#board");
+  board.addEventListener("touchstart", (e) => { const t = e.touches[0]; x0 = t.clientX; y0 = t.clientY; t0 = Date.now(); }, { passive: true });
+  board.addEventListener("touchend", (e) => {
+    if (!state.project || matchMedia("(min-width: 900px)").matches) return;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - x0, dy = t.clientY - y0;
+    if (Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy) * 1.5 || Date.now() - t0 > 800) return;
+    const lanes = state.project.lanes;
+    const i = lanes.indexOf(state.lane) + (dx < 0 ? 1 : -1);
+    if (i >= 0 && i < lanes.length) setLane(lanes[i]);
+  }, { passive: true });
+}
+
+// desktop drag and drop between columns
+{
+  const board = $("#board");
+  let dragId = null;
+  board.addEventListener("dragstart", (e) => {
+    const c = e.target.closest(".card");
+    if (!c) return;
+    dragId = Number(c.dataset.id);
+    c.classList.add("dragging");
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", String(dragId));
+  });
+  board.addEventListener("dragend", (e) => { e.target.closest?.(".card")?.classList.remove("dragging"); document.querySelectorAll(".cards.drop").forEach((x) => x.classList.remove("drop")); });
+  board.addEventListener("dragover", (e) => {
+    const z = e.target.closest(".cards");
+    if (!z || dragId == null) return;
+    e.preventDefault();
+    document.querySelectorAll(".cards.drop").forEach((x) => x !== z && x.classList.remove("drop"));
+    z.classList.add("drop");
+  });
+  board.addEventListener("drop", async (e) => {
+    const z = e.target.closest(".cards");
+    if (!z || dragId == null) return;
+    e.preventDefault();
+    z.classList.remove("drop");
+    const id = dragId; dragId = null;
+    const card = state.cards.find((c) => c.id === id);
+    if (card && card.lane !== z.dataset.lane) await moveCard(id, z.dataset.lane);
+  });
+}
+
+$("#project").addEventListener("change", (e) => { state.lane = null; go(e.target.value); });
+
+// ---------- card detail ----------
+async function loadCard() {
+  try {
+    state.card = await api("GET", `/api/cards/${state.cardId}?html`);
+  } catch { state.card = null; return go(state.project?.name); }
+  renderDetail();
+  openSheet();
+}
+
+function sessionControls(sid) {
+  if (!sid) return "";
+  const ids = String(sid).split(/[\s,]+/).filter(Boolean);
+  const local = ids.find((x) => /^local_[A-Za-z0-9-]{1,64}$/.test(x));
+  const open = local
+    ? `<a class="btn small primary" href="claude://code/continue?session=${encodeURIComponent(local)}">Open session</a>`
+    : `<a class="btn small" href="claude://code/needs-input" title="Only a desktop local_… id can open a specific session">Open Claude</a>`;
+  return `<div class="d-sub" style="margin-top:8px">${open}
+    <button class="btn small" data-copy="${esc(ids.join(" "))}">Copy id</button>
+    <span class="session">${ids.map(esc).join("<br>")}</span></div>`;
+}
+
+const KIND_TEXT = {
+  created: (p) => `created in ${esc(p.lane)}`,
+  lane_moved: (p) => `moved ${esc(p.from)} → <b>${esc(p.to)}</b>`,
+  answered: (p) => `answered “${esc(p.question)}”: <span class="txt">${esc(p.answer)}</span>`,
+  asked: (p) => `asked: <span class="txt">${esc(p.text)}</span>`,
+  commented: (p) => `<span class="txt">${esc(p.text)}</span>`,
+  linked: (p) => `linked <a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.label)}</a>`,
+  updated: (p) => `updated ${Object.entries(p).map(([k, v]) => k === "status" ? `status: <span class="txt">${esc(v)}</span>` : esc(k)).join(", ")}`,
+};
+
+function renderDetail() {
+  const c = state.card;
+  if (!c) return;
+  // keep anything typed in a textarea across live re-renders
+  const drafts = {};
+  document.querySelectorAll("#detail textarea[name]").forEach((t) => (drafts[t.name] = t.value));
+  const focused = document.activeElement?.name;
+
+  const open = c.questions.filter((q) => !q.answer);
+  const answered = c.questions.filter((q) => q.answer);
+  const i = c.lanes.indexOf(c.lane);
+  const next = c.lanes[i + 1];
+  const qHTML = (q) => `<div class="q ${q.answer ? "" : "open"}">
+      <div class="qt">${esc(q.text)}</div>
+      <div class="who">Q${q.id} · ${esc(q.asked_by)} · ${ago(q.created_at)}</div>
+      ${q.answer
+        ? `<div class="ans">${esc(q.answer)}</div><div class="who">answered ${ago(q.answered_at)}</div>`
+        : `${q.choices ? `<div class="choices">${q.choices.map((ch) => `<button class="btn" data-answer="${q.id}" data-value="${esc(ch)}">${esc(ch)}</button>`).join("")}</div>` : ""}
+           <form data-answer-form="${q.id}"><textarea name="answer-${q.id}" rows="1" placeholder="${q.choices ? "Or write an answer…" : "Your answer…"}"></textarea><button class="btn primary" type="submit">Send</button></form>`}
+    </div>`;
+
+  $("#detail").innerHTML = `
+    <div class="d-head"><button class="back" data-close>‹ ${esc(c.project)}</button><span class="spacer"></span>
+      ${next ? `<button class="btn small primary" data-move="${esc(next)}">Move to ${esc(next)} →</button>` : ""}</div>
+    <h1 id="d-title">${esc(c.title)}</h1>
+    <div class="d-sub"><span class="chip">${esc(c.lane)}</span><span>#${c.id}</span><span>updated ${ago(c.updated_at)}</span></div>
+    ${sessionControls(c.session_id)}
+    ${c.status ? `<section class="block"><h3>Status</h3><div class="status-note">${esc(c.status)}</div></section>` : ""}
+    ${open.length ? `<section class="block"><h3>Open questions (${open.length})</h3>${open.map(qHTML).join("")}</section>` : ""}
+    <section class="block"><h3>Move to</h3><div class="move">
+      ${c.lanes.map((l) => `<button class="btn" data-move="${esc(l)}" aria-pressed="${l === c.lane}">${esc(l)}</button>`).join("")}
+    </div></section>
+    ${c.links.length ? `<section class="block"><h3>Links</h3><div class="links">
+      ${c.links.map((l) => `<a href="${esc(l.url)}" target="_blank" rel="noopener"><span>${esc(l.label)}</span><small>${esc(l.url.replace(/^https?:\/\//, ""))}</small></a>`).join("")}
+    </div></section>` : ""}
+    ${c.spec ? `<section class="block"><h3>Spec</h3><div class="spec">${c.spec_html}</div></section>` : ""}
+    ${answered.length ? `<section class="block"><h3>Answered</h3>${answered.map(qHTML).join("")}</section>` : ""}
+    <section class="block comment"><h3>Activity</h3>
+      <form data-comment><textarea name="comment" rows="1" placeholder="Comment for Claude…"></textarea><button class="btn primary" type="submit">Post</button></form>
+      <ul class="log">${c.events.map((e) => `<li><span class="who ${e.actor}">${e.actor === "human" ? "You" : "Claude"}</span> ${(KIND_TEXT[e.kind] || (() => esc(e.kind)))(e.payload)} <span class="when">· ${ago(e.created_at)}</span></li>`).join("")}</ul>
+    </section>`;
+
+  for (const [k, v] of Object.entries(drafts)) { const t = $(`#detail textarea[name="${k}"]`); if (t) t.value = v; }
+  if (focused) $(`#detail textarea[name="${focused}"]`)?.focus();
+}
+
+function openSheet() {
+  const s = $("#sheet");
+  if (s.hidden) { s.hidden = false; document.body.style.overflow = "hidden"; $(".sheet-panel").scrollTop = 0; }
+}
+function closeSheet() {
+  $("#sheet").hidden = true;
+  document.body.style.overflow = "";
+  state.card = null;
+}
+
+async function moveCard(id, lane) {
+  await api("PATCH", `/api/cards/${id}`, { lane });
+  toast(`Moved to ${lane}`);
+  await refresh(id);
+}
+
+async function refresh(cardId) {
+  await loadBoard();
+  if (state.cardId && (!cardId || cardId === state.cardId)) {
+    state.card = await api("GET", `/api/cards/${state.cardId}?html`).catch(() => null);
+    renderDetail();
+  }
+}
+
+$("#sheet").addEventListener("click", async (e) => {
+  const t = e.target;
+  if (t.closest("[data-close]")) return go(state.project?.name);
+  const mv = t.closest("[data-move]");
+  if (mv && mv.getAttribute("aria-pressed") !== "true") return moveCard(state.card.id, mv.dataset.move);
+  const ans = t.closest("[data-answer]");
+  if (ans) {
+    ans.disabled = true;
+    await api("POST", `/api/questions/${ans.dataset.answer}/answer`, { answer: ans.dataset.value }).finally(() => (ans.disabled = false));
+    toast("Answered");
+    return refresh(state.card.id);
+  }
+  const cp = t.closest("[data-copy]");
+  if (cp) {
+    try { await navigator.clipboard.writeText(cp.dataset.copy); toast("Copied session id"); }
+    catch { prompt("Session id", cp.dataset.copy); }
+  }
+});
+
+$("#sheet").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  const ta = f.querySelector("textarea");
+  const text = ta.value.trim();
+  if (!text) return;
+  const btn = f.querySelector("button");
+  btn.disabled = true;
+  try {
+    if (f.dataset.answerForm) await api("POST", `/api/questions/${f.dataset.answerForm}/answer`, { answer: text });
+    else await api("POST", `/api/cards/${state.card.id}/comments`, { text });
+    ta.value = "";
+    toast(f.dataset.answerForm ? "Answered" : "Posted");
+    await refresh(state.card.id);
+  } finally { btn.disabled = false; }
+});
+
+// Cmd/Ctrl+Enter submits a textarea
+$("#sheet").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && e.target.tagName === "TEXTAREA") { e.preventDefault(); e.target.form.requestSubmit(); }
+  if (e.key === "Escape") go(state.project?.name);
+});
+
+// ---------- live updates ----------
+function connect() {
+  const token = store.get("lanes-token");
+  const es = new EventSource(`/api/stream${token ? `?token=${encodeURIComponent(token)}` : ""}`);
+  const dot = $("#conn");
+  let timer;
+  es.addEventListener("hello", () => { dot.classList.add("live"); dot.title = "Live"; refreshAll(); });
+  es.addEventListener("change", (m) => {
+    const ev = JSON.parse(m.data);
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      if (!state.projects.some((p) => p.id === ev.project_id)) { state.projects = await api("GET", "/api/projects"); renderProjectPicker(); if (!state.project) return route(); }
+      if (ev.project_id === state.project?.id) refresh();
+    }, 150);
+  });
+  es.onerror = () => { dot.classList.remove("live"); dot.title = "Reconnecting…"; };
+}
+let first = true;
+async function refreshAll() {
+  if (first) { first = false; return; } // initial load is done by route()
+  state.projects = await api("GET", "/api/projects");
+  await refresh();
+}
+
+window.addEventListener("hashchange", route);
+document.addEventListener("visibilitychange", () => { if (!document.hidden && state.project) refresh(); });
+setInterval(() => { if (!document.hidden && state.project && !state.cardId) renderBoard(); }, 60000); // keep "ago" fresh
+
+route().then(connect).catch(() => {});

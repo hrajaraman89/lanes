@@ -1,0 +1,176 @@
+import { networkInterfaces } from "node:os";
+import { join } from "node:path";
+import * as store from "./db";
+import { renderMarkdown } from "./md";
+
+const PORT = Number(process.env.LANES_PORT ?? 4747);
+const HOST = process.env.LANES_HOST ?? "0.0.0.0";
+const TOKEN = process.env.LANES_TOKEN || "";
+const PUBLIC = join(import.meta.dir, "..", "public");
+
+const json = (data: unknown, status = 200) =>
+  new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8" } });
+
+// Anything that isn't the web UI is Claude. The UI sends X-Lanes-Actor: human.
+const actorOf = (req: Request): store.Actor => (req.headers.get("x-lanes-actor") === "human" ? "human" : "claude");
+
+function authorized(req: Request, url: URL) {
+  if (!TOKEN) return true;
+  const h = req.headers.get("authorization");
+  return h === `Bearer ${TOKEN}` || url.searchParams.get("token") === TOKEN;
+}
+
+async function body(req: Request): Promise<any> {
+  try { return await req.json(); } catch { throw new store.HttpError(400, "body must be JSON"); }
+}
+
+// Enrich events with a snapshot of the card so a waiting Claude session has what it needs to act.
+function withCard(e: store.Event) {
+  const c = e.card_id ? store.getCard(e.card_id) : null;
+  return {
+    ...e,
+    card: c && { id: c.id, title: c.title, lane: c.lane, project: c.project, session_id: c.session_id, status: c.status, open_questions: c.open_questions },
+  };
+}
+
+// ---------- long-poll waiters ----------
+type Waiter = { since: number; project?: string; actor?: string; resolve: (ev: store.Event[]) => void };
+const waiters = new Set<Waiter>();
+const sseClients = new Set<ReadableStreamDefaultController>();
+const enc = new TextEncoder();
+
+store.onEvent((e) => {
+  const msg = enc.encode(`id: ${e.id}\nevent: change\ndata: ${JSON.stringify(e)}\n\n`);
+  for (const c of sseClients) { try { c.enqueue(msg); } catch { sseClients.delete(c); } }
+  for (const w of waiters) {
+    const hits = store.eventsSince(w);
+    if (hits.length) { waiters.delete(w); w.resolve(hits); }
+  }
+});
+
+async function waitForEvents(f: { since: number; project?: string; actor?: string }, timeoutMs: number, signal: AbortSignal) {
+  const now = store.eventsSince(f);
+  if (now.length || timeoutMs <= 0) return now;
+  return new Promise<store.Event[]>((resolve) => {
+    const w: Waiter = { ...f, resolve: (ev) => { clearTimeout(t); resolve(ev); } };
+    const t = setTimeout(() => { waiters.delete(w); resolve([]); }, timeoutMs);
+    signal.addEventListener("abort", () => { clearTimeout(t); waiters.delete(w); resolve([]); });
+    waiters.add(w);
+  });
+}
+
+// ---------- routes ----------
+async function api(req: Request, url: URL): Promise<Response> {
+  const p = url.pathname.replace(/\/+$/, "");
+  const m = req.method;
+  const actor = actorOf(req);
+  let r: RegExpMatchArray | null;
+
+  if (p === "/api/health") return json({ ok: true, max_event_id: store.maxEventId() });
+
+  if (p === "/api/projects" && m === "GET") return json(store.listProjects());
+  if (p === "/api/projects" && m === "POST") {
+    const b = await body(req);
+    if (!b.name) throw new store.HttpError(400, "name is required");
+    return json(store.upsertProject(b.name, b.repo_path, b.lanes));
+  }
+
+  if (p === "/api/cards" && m === "GET")
+    return json(store.listCards({ project: url.searchParams.get("project") ?? undefined, lane: url.searchParams.get("lane") ?? undefined }));
+  if (p === "/api/cards" && m === "POST") return json(store.createCard(await body(req), actor), 201);
+
+  if ((r = p.match(/^\/api\/cards\/(\d+)$/))) {
+    const id = Number(r[1]);
+    if (m === "GET") {
+      const c = store.getCardFull(id);
+      if (!c) throw new store.HttpError(404, `card ${id} not found`);
+      return json(url.searchParams.has("html") ? { ...c, spec_html: renderMarkdown(c.spec) } : c);
+    }
+    if (m === "PATCH") return json(store.updateCard(id, await body(req), actor));
+    if (m === "DELETE") { store.deleteCard(id); return json({ ok: true }); }
+  }
+  if ((r = p.match(/^\/api\/cards\/(\d+)\/links$/)) && m === "POST") {
+    const b = await body(req);
+    return json(store.addLink(Number(r[1]), b.label, b.url, actor), 201);
+  }
+  if ((r = p.match(/^\/api\/cards\/(\d+)\/questions$/)) && m === "POST") {
+    const b = await body(req);
+    return json(store.ask(Number(r[1]), b.text, b.choices ?? null, actor), 201);
+  }
+  if ((r = p.match(/^\/api\/cards\/(\d+)\/comments$/)) && m === "POST") {
+    const b = await body(req);
+    return json(store.comment(Number(r[1]), b.text ?? "", actor), 201);
+  }
+  if ((r = p.match(/^\/api\/questions\/(\d+)\/answer$/)) && m === "POST") {
+    const b = await body(req);
+    return json(store.answer(Number(r[1]), String(b.answer ?? ""), actor));
+  }
+
+  // Long-poll. ?since=<event id>&project=X&actor=human&timeout=<seconds, max 120>
+  if (p === "/api/events" && m === "GET") {
+    const sinceParam = url.searchParams.get("since");
+    const since = sinceParam === null || sinceParam === "" ? store.maxEventId() : Number(sinceParam);
+    const timeout = Math.min(Number(url.searchParams.get("timeout") ?? 0), 120) * 1000;
+    const f = { since, project: url.searchParams.get("project") ?? undefined, actor: url.searchParams.get("actor") ?? undefined };
+    const ev = await waitForEvents(f, timeout, req.signal);
+    return json({ since, max_event_id: store.maxEventId(), events: ev.map(withCard) });
+  }
+
+  if (p === "/api/stream" && m === "GET") {
+    let ctrl: ReadableStreamDefaultController;
+    let ping: Timer;
+    const stream = new ReadableStream({
+      start(c) {
+        ctrl = c;
+        sseClients.add(c);
+        c.enqueue(enc.encode(`retry: 2000\nevent: hello\ndata: ${JSON.stringify({ max_event_id: store.maxEventId() })}\n\n`));
+        ping = setInterval(() => { try { c.enqueue(enc.encode(`: ping\n\n`)); } catch { clearInterval(ping); } }, 20000);
+      },
+      cancel() { clearInterval(ping); sseClients.delete(ctrl); },
+    });
+    req.signal.addEventListener("abort", () => { clearInterval(ping); sseClients.delete(ctrl); });
+    return new Response(stream, {
+      headers: { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive", "x-accel-buffering": "no" },
+    });
+  }
+
+  if (p === "/api/render" && m === "POST") return json({ html: renderMarkdown((await body(req)).markdown ?? "") });
+
+  throw new store.HttpError(404, `no route ${m} ${p}`);
+}
+
+const server = Bun.serve({
+  port: PORT,
+  hostname: HOST,
+  idleTimeout: 0, // SSE and long-polls stay open
+  async fetch(req) {
+    const url = new URL(req.url);
+    if (url.pathname.startsWith("/api/")) {
+      if (!authorized(req, url)) return json({ error: "unauthorized: set LANES_TOKEN / enter the token" }, 401);
+      try { return await api(req, url); }
+      catch (e: any) {
+        if (e instanceof store.HttpError) return json({ error: e.message }, e.status);
+        console.error(e);
+        return json({ error: String(e?.message ?? e) }, 500);
+      }
+    }
+    // Static files. Every unknown path serves the single page.
+    const rel = url.pathname === "/" ? "/index.html" : url.pathname;
+    if (!rel.includes("..")) {
+      const f = Bun.file(join(PUBLIC, rel));
+      if (await f.exists()) return new Response(f, { headers: { "cache-control": "no-cache" } });
+    }
+    return new Response(Bun.file(join(PUBLIC, "index.html")), { headers: { "cache-control": "no-cache" } });
+  },
+});
+
+function lanIPs(): string[] {
+  return Object.values(networkInterfaces())
+    .flat()
+    .filter((i): i is NonNullable<typeof i> => !!i && i.family === "IPv4" && !i.internal)
+    .map((i) => i.address);
+}
+
+console.log(`Lanes running on port ${server.port}${TOKEN ? " (token required)" : " (no token: LAN only, never expose to the internet)"}`);
+console.log(`  local: http://localhost:${server.port}`);
+for (const ip of lanIPs()) console.log(`  phone: http://${ip}:${server.port}`);

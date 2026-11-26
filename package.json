@@ -1,0 +1,13 @@
+{
+  "name": "lanes",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "lanes": "bin/lanes.ts"
+  },
+  "scripts": {
+    "start": "bun src/server.ts",
+    "dev": "bun --watch src/server.ts"
+  }
+}
