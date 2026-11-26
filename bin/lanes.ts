@@ -22,6 +22,12 @@ const HELP = `lanes: read and write the Lanes board (server at ${BASE})
   lanes card claim <id> [session-id]   Take ownership (defaults to this Claude session's ids)
   lanes card brief <id>                Starting prompt for the card's own session
   lanes card request-session <id>      Ask the dispatcher for a session now
+  lanes card delete <id>
+
+  lanes project auto <key> --on|--off  Auto-agents: every new card gets a headless Claude run
+                                       that triages it and ships pointed fixes
+  lanes agents [--all] [--json]        Auto-agent runs (queued, running, recent)
+  lanes agent start|stop|log <card>    Run the agent on a card now, stop it, or read its transcript
   lanes list [--project P] [--lane L] [--json]
 
   lanes backlog add "text" [--image f.png ...] [--project P] [--from WHO] [--lane Spec]
@@ -29,7 +35,7 @@ const HELP = `lanes: read and write the Lanes board (server at ${BASE})
   lanes attach <card> <file> [file ...]
 
   lanes testflight setup <project> --bundle-id com.example.app
-  lanes testflight status | poll | off <project>
+  lanes testflight status | poll [--since ISO|--days N] | off <project>
       Pull TestFlight feedback (screenshots + comments) and crash reports into Backlog.
 
   lanes import <file.json>          (also: lanes --import <file.json>)
@@ -212,7 +218,12 @@ switch (cmd) {
         if (!res.ok) die(`${res.status}: ${text}`);
         console.log(text);
       }
-    } else die("usage: lanes project add|list|playbook");
+    } else if (sub === "auto") {
+      const key = pos[0] ?? die("usage: lanes project auto <key> --on|--off");
+      if (!flags.on && !flags.off) die("pass --on or --off");
+      const r = await req("POST", `/api/projects/${encodeURIComponent(key)}/auto`, { enabled: !!flags.on });
+      console.log(`auto-agents ${r.enabled ? "on" : "off"} for ${r.project}`);
+    } else die("usage: lanes project add|list|playbook|auto");
     break;
   }
 
@@ -271,7 +282,11 @@ switch (cmd) {
       const id = pos[0] ?? die("usage: lanes card request-session <id>");
       const e = await req("POST", `/api/cards/${id}/request-session`, {});
       console.log(`requested a session for #${id} (event ${e.id})`);
-    } else die("usage: lanes card create|update|get|claim|brief|request-session");
+    } else if (sub === "delete") {
+      const id = pos[0] ?? die("usage: lanes card delete <id>");
+      await req("DELETE", `/api/cards/${id}`);
+      console.log(`deleted #${id}`);
+    } else die("usage: lanes card create|update|get|claim|brief|request-session|delete");
     break;
   }
 
@@ -359,7 +374,8 @@ switch (cmd) {
       await req("POST", `/api/projects/${encodeURIComponent(proj)}/testflight`, { bundle_id: null });
       console.log(`TestFlight import off for ${proj}`);
     } else if (sub === "poll") {
-      for (const r of await req("POST", "/api/testflight/poll", {})) console.log(r.error ? `${r.project}: error: ${r.error}` : `${r.project}: ${r.created} new card(s)`);
+      const since = str(flags.since) ?? (str(flags.days) ? new Date(Date.now() - Number(flags.days) * 86400_000).toISOString() : undefined);
+      for (const r of await req("POST", "/api/testflight/poll", since ? { since } : {})) console.log(r.error ? `${r.project}: error: ${r.error}` : `${r.project}: ${r.created} new card(s)`);
     } else if (sub === "status" || !sub) {
       const s = await req("GET", "/api/testflight");
       if (asJson) { console.log(JSON.stringify(s, null, 2)); break; }
@@ -368,6 +384,29 @@ switch (cmd) {
       for (const p of s.projects) console.log(`${p.project}: ${p.bundle_id}  imported ${p.imported ?? 0}  last poll ${p.last_poll_at ?? "never"}${p.last_error ? `  ERROR: ${p.last_error}` : ""}`);
       if (!s.projects.length) console.log("no projects set up (lanes testflight setup <project> --bundle-id …)");
     } else die("usage: lanes testflight setup|status|poll|off");
+    break;
+  }
+
+  case "agents": {
+    const { flags } = parse(process.argv.slice(3));
+    const list = await req("GET", `/api/agents${flags.all ? "?all" : ""}`);
+    if (asJson) { console.log(JSON.stringify(list, null, 2)); break; }
+    if (!list.length) console.log("(no agent runs)");
+    for (const a of list) console.log(`#${a.card_id}  ${a.state.padEnd(9)} ${a.started_at ?? a.created_at}  ${a.title}${a.session_uuid ? `\n     session ${a.session_uuid}` : ""}`);
+    break;
+  }
+
+  case "agent": {
+    const { pos, flags } = parse(rest);
+    const card = pos[0] ?? die("usage: lanes agent start|stop|log <card>");
+    if (sub === "start") { const a = await req("POST", `/api/cards/${card}/agent`, {}); console.log(`agent ${a.state} for #${card}`); }
+    else if (sub === "stop") { await req("POST", `/api/cards/${card}/agent/stop`, {}); console.log(`stopped the agent on #${card}`); }
+    else if (sub === "log") {
+      const r = await req("GET", `/api/cards/${card}/agent/log?max=${str(flags.max) ?? 300}`);
+      if (!r.agent) die(`no agent runs for #${card}`);
+      console.log(`run ${r.agent.id}: ${r.agent.state}${r.agent.session_uuid ? `, session ${r.agent.session_uuid}` : ""}`);
+      for (const l of r.lines) console.log(l);
+    } else die("usage: lanes agent start|stop|log <card>");
     break;
   }
 

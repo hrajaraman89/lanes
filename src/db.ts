@@ -68,6 +68,14 @@ CREATE TABLE IF NOT EXISTS attachments (
   size INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
+CREATE TABLE IF NOT EXISTS agents (
+  id INTEGER PRIMARY KEY,
+  card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+  state TEXT NOT NULL DEFAULT 'queued',
+  session_uuid TEXT, pid INTEGER, log_path TEXT, reason TEXT, summary TEXT,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  started_at TEXT, ended_at TEXT
+);
 CREATE INDEX IF NOT EXISTS idx_cards_project ON cards(project_id, lane);
 CREATE INDEX IF NOT EXISTS idx_events_card ON events(card_id);
 CREATE INDEX IF NOT EXISTS idx_events_actor ON events(actor, id);
@@ -148,7 +156,8 @@ export type Card = {
 const CARD_SELECT = `
   SELECT c.*, p.name AS project, p.key AS project_key,
     (SELECT COUNT(*) FROM questions q WHERE q.card_id = c.id AND q.answer IS NULL) AS open_questions,
-    (SELECT COUNT(*) FROM attachments a WHERE a.card_id = c.id) AS attachment_count
+    (SELECT COUNT(*) FROM attachments a WHERE a.card_id = c.id) AS attachment_count,
+    (SELECT state FROM agents g WHERE g.card_id = c.id ORDER BY g.id DESC LIMIT 1) AS agent_state
   FROM cards c JOIN projects p ON p.id = c.project_id`;
 
 export function listCards(f: { project?: string; lane?: string } = {}): Card[] {
@@ -415,7 +424,8 @@ export async function addBacklog(input: { text: string; project?: string; source
     title, lane, text, source, from: input.from ?? null,
     attachments: atts.map((a) => ({ id: a.id, filename: a.filename, mime: a.mime, url: a.url, local_path: a.local_path })),
   });
-  maybeRequestSession(card.id, "human", "created");
+  // With auto-agents on, the agent triages the card first; a structural card asks for a session when it moves to Spec.
+  if (!(p.meta as any).auto_agent?.enabled) maybeRequestSession(card.id, "human", "created");
   return getCardFull(card.id)!;
 }
 
@@ -490,6 +500,8 @@ function addEvent(cardId: number, kind: string, actor: Actor, payload: unknown):
   queueMicrotask(() => listeners.forEach((fn) => fn(e)));
   return e;
 }
+
+export const addCardEvent = (cardId: number, kind: string, actor: Actor, payload: unknown) => addEvent(cardId, kind, actor, payload);
 
 export function maxEventId(): number {
   return (db.query("SELECT COALESCE(MAX(id), 0) AS m FROM events").get() as any).m;

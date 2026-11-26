@@ -129,7 +129,7 @@ function cardHTML(c) {
   return `<a class="card" href="#/${encodeURIComponent(state.project.key)}/${c.id}" draggable="true" data-id="${c.id}">
     <div class="t"><span>${esc(c.title)}</span>${c.open_questions ? `<span class="badge">${c.open_questions} question${c.open_questions > 1 ? "s" : ""}</span>` : ""}</div>
     ${c.status ? `<div class="status">${esc(c.status)}</div>` : ""}
-    <div class="meta"><span class="chip">${esc(c.lane)}</span><span>#${c.id}</span>${c.attachment_count ? `<span class="chip">${c.attachment_count} file${c.attachment_count > 1 ? "s" : ""}</span>` : ""}${c.source && c.source !== "import" ? `<span>via ${esc(c.source)}</span>` : ""}<span>${ago(c.updated_at)}</span></div>
+    <div class="meta"><span class="chip">${esc(c.lane)}</span><span>#${c.id}</span>${c.agent_state === "running" || c.agent_state === "queued" ? `<span class="chip agent">agent ${c.agent_state}</span>` : ""}${c.attachment_count ? `<span class="chip">${c.attachment_count} file${c.attachment_count > 1 ? "s" : ""}</span>` : ""}${c.source && c.source !== "import" ? `<span>via ${esc(c.source)}</span>` : ""}<span>${ago(c.updated_at)}</span></div>
   </a>`;
 }
 
@@ -222,6 +222,33 @@ async function loadCard() {
   openSheet();
 }
 
+function agentSection(c) {
+  const a = c.agent;
+  if (!a) return "";
+  const live = a.state === "running" || a.state === "queued";
+  const when = a.ended_at ? `finished ${ago(a.ended_at)}` : a.started_at ? `started ${ago(a.started_at)}` : `queued ${ago(a.created_at)}`;
+  return `<section class="block"><h3>Agent</h3><div class="agentbox">
+    <div class="d-sub"><span class="chip agent ${esc(a.state)}">${esc(a.state.replace("_", " "))}</span><span>${when}</span>
+      <span class="spacer"></span>
+      ${live ? `<button class="btn small" data-agent-stop>Stop</button>` : `<button class="btn small" data-agent-start>Run again</button>`}
+      <button class="btn small" data-agent-log>${state.showLog ? "Hide transcript" : "Transcript"}</button></div>
+    ${a.summary && !live ? `<div class="agent-summary">${esc(a.summary)}</div>` : ""}
+    ${state.showLog ? `<pre class="agentlog" id="agentlog">Loading…</pre>` : ""}
+  </div></section>`;
+}
+
+async function loadAgentLog() {
+  const el = $("#agentlog");
+  if (!el || !state.card) return;
+  const r = await api("GET", `/api/cards/${state.card.id}/agent/log?max=200`).catch(() => null);
+  if (!r) return;
+  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+  el.textContent = r.lines.length ? r.lines.join("\n") : "(nothing yet)";
+  if (atBottom || !el.dataset.loaded) el.scrollTop = el.scrollHeight;
+  el.dataset.loaded = "1";
+}
+setInterval(() => { if (state.showLog && !document.hidden) loadAgentLog(); }, 5000);
+
 function sessionLaneOf(p) {
   const want = (p?.session_lane || "Spec").toLowerCase();
   return p?.lanes.find((l) => l.toLowerCase() === want) || p?.lanes[1];
@@ -238,9 +265,12 @@ function sessionControls(sid, c) {
   }
   const ids = String(sid).split(/[\s,]+/).filter(Boolean);
   const local = ids.find((x) => /^local_[A-Za-z0-9-]{1,64}$/.test(x));
+  const cli = ids.find((x) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(x));
   const open = local
     ? `<a class="btn small primary" href="claude://code/continue?session=${encodeURIComponent(local)}">Open session</a>`
-    : `<a class="btn small" href="claude://code/needs-input" title="Only a desktop local_… id can open a specific session">Open Claude</a>`;
+    : cli
+      ? `<a class="btn small primary" href="claude://resume?session=${encodeURIComponent(cli)}" title="Imports this terminal session into the Claude app">Open in Claude</a>`
+      : `<a class="btn small" href="claude://code/needs-input">Open Claude</a>`;
   return `<div class="d-sub" style="margin-top:8px">${open}
     <button class="btn small" data-copy="${esc(ids.join(" "))}">Copy id</button>
     <span class="session">${ids.map(esc).join("<br>")}</span></div>`;
@@ -254,6 +284,9 @@ const KIND_TEXT = {
   commented: (p) => `<span class="txt">${esc(p.text)}</span>`,
   backlog_added: (p) => `added to Backlog${p.source ? ` via ${esc(p.source)}` : ""}${p.attachments?.length ? ` with ${p.attachments.length} file${p.attachments.length > 1 ? "s" : ""}` : ""}`,
   needs_session: (p) => `requested a Claude session for this card${p.reason === "requested" ? "" : ` (entered ${esc(p.lane)})`}`,
+  agent_queued: (p) => `queued the triage agent${p.reason === "manual" ? " (run by hand)" : ""}`,
+  agent_started: (p) => `agent started (session <span class="session">${esc(p.session)}</span>)`,
+  agent_finished: (p) => `agent ${esc(p.state)}${p.summary ? `: <span class="txt">${esc(p.summary)}</span>` : ""}`,
   claimed: (p) => `session <span class="session">${esc(p.session_id)}</span> took this card`,
   attached: (p) => `attached ${(p.files || []).map(esc).join(", ")}`,
   linked: (p) => `linked <a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.label)}</a>`,
@@ -289,6 +322,7 @@ function renderDetail() {
       ${c.source && c.source !== "import" ? `<span>· via ${esc(c.source)}${c.source_from ? ` from ${esc(c.source_from)}` : ""}</span>` : ""}
       ${c.branch ? `<span class="session">${esc(c.branch)}</span>` : ""}</div>
     ${sessionControls(c.session_id, c)}
+    ${agentSection(c)}
     ${c.status ? `<section class="block"><h3>Status</h3><div class="status-note">${esc(c.status)}</div></section>` : ""}
     ${open.length ? `<section class="block"><h3>Open questions (${open.length})</h3>${open.map(qHTML).join("")}</section>` : ""}
     <section class="block"><h3>Move to</h3><div class="move">
@@ -309,6 +343,7 @@ function renderDetail() {
       <ul class="log">${c.events.map((e) => `<li><span class="who ${e.actor}">${e.actor === "human" ? "You" : e.actor === "system" ? "Lanes" : "Claude"}</span> ${(KIND_TEXT[e.kind] || (() => esc(e.kind)))(e.payload)} <span class="when">· ${ago(e.created_at)}</span></li>`).join("")}</ul>
     </section>`;
 
+  if (state.showLog) loadAgentLog();
   for (const [k, v] of Object.entries(drafts)) { const t = $(`#detail textarea[name="${k}"]`); if (t) t.value = v; }
   if (focused) $(`#detail textarea[name="${focused}"]`)?.focus();
 }
@@ -463,6 +498,9 @@ $("#sheet").addEventListener("click", async (e) => {
     toast("Answered");
     return refresh(state.card.id);
   }
+  if (t.closest("[data-agent-log]")) { state.showLog = !state.showLog; return renderDetail(); }
+  if (t.closest("[data-agent-start]")) { await api("POST", `/api/cards/${state.card.id}/agent`, {}); toast("Agent queued"); return refresh(state.card.id); }
+  if (t.closest("[data-agent-stop]")) { await api("POST", `/api/cards/${state.card.id}/agent/stop`, {}); toast("Agent stopped"); return refresh(state.card.id); }
   if (t.closest("[data-request-session]")) {
     await api("POST", `/api/cards/${state.card.id}/request-session`, {});
     toast("Session requested");

@@ -35,6 +35,12 @@ export function configureProject(ref: string, bundleId: string | null) {
   return t;
 }
 
+/** Re-import submissions newer than `since` (ISO date) on the next poll; existing cards are skipped by key. */
+export function rewind(since: string) {
+  if (Number.isNaN(Date.parse(since))) throw new store.HttpError(400, `bad since: ${since}`);
+  for (const p of store.listProjects().filter(settingsOf)) saveSettings(p, { ...settingsOf(p)!, since: new Date(since).toISOString() });
+}
+
 export function status() {
   const cfg = ascConfig();
   return {

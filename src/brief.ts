@@ -52,3 +52,72 @@ When the card reaches ${p.lanes[p.lanes.length - 1]}, write the final status not
 - Status: ${c.status || "(none)"}${c.branch ? `\n- Branch: ${c.branch}` : ""}${c.source && c.source !== "import" ? `\n- Captured via ${c.source}${c.source_from ? ` from ${c.source_from}` : ""}` : ""}
 ${section("Spec", c.spec)}${section("Links", c.links.map((l: any) => `- ${l.label}: ${l.url}`).join("\n"))}${section("Attachments", c.attachments.map((a: any) => `- ${a.filename}: ${a.local_path}`).join("\n"))}${section("Open questions", open.map((q: any) => `- Q${q.id}: ${q.text}${q.choices ? ` (choices: ${q.choices.join(", ")})` : ""}`).join("\n"))}${section("Answered", answered.map((q: any) => `- ${q.text} → ${q.answer}`).join("\n"))}`;
 }
+
+// ---------- auto-agent brief (headless `claude -p` run per new card) ----------
+export function agentBrief(id: number, sessionUuid: string): string {
+  const c = store.getCardFull(id);
+  if (!c) throw new store.HttpError(404, `card ${id} not found`);
+  const p = store.getProject(c.project_id)!;
+  const repo = p.repo_path ?? "(no repo)";
+  const lanes = p.lanes.join(" → ");
+  const has = (l: string) => p.lanes.some((x) => x.toLowerCase() === l.toLowerCase());
+  const onMain = has("On main") ? "On main" : "Approved";
+
+  return `You are the Lanes auto-agent for card #${c.id} in project ${p.name}. You run headless (claude -p) in ${repo}, session ${sessionUuid}. Nobody is watching this run live and nobody can answer you mid-run: work autonomously, and when you need Hari, put a question on the card and end the run.
+
+You own this one card. You are its orchestrator in the sense of the repo's workflow, so you write to Lanes for this card yourself (the "only the orchestrator writes" rule is satisfied by you, for this card only). Don't touch other cards.
+
+# The card
+
+- Title: ${c.title}
+- Lane: ${c.lane}
+- Captured via: ${c.source ?? "unknown"}${c.source_from ? ` (from ${c.source_from})` : ""}
+
+${c.spec?.trim() || "(no text)"}
+${c.attachments.length ? `\nAttachments (Read each one; screenshots are the bug report):\n${c.attachments.map((a: any) => `- ${a.local_path}`).join("\n")}\n` : ""}
+Full card: \`lanes card get ${c.id} --json\`. Board lanes: ${lanes}.
+
+# Step 1: triage (read-only, aim for under 15 minutes)
+
+Read AGENTS.md (CLAUDE.md) and docs-for-md/workflow.md, then only the area docs you need. Find the code involved. Decide:
+
+- **pointed**: a specific fix or small upgrade. It stays inside existing code paths, touches a few files, and you can state the fix in two or three sentences. No changes to data models or persisted state (SwiftData models, migrations, backup/sync payloads), no changes to contracts (Cloudflare worker endpoints or request/response shapes, shared types other code depends on), no new screens, flows or navigation, no UX redesign that needs a mockup, and no open product question.
+- **structural**: anything else, including anything you're unsure about.
+
+Record it right away:
+\`lanes card update ${c.id} --title "<clear, specific title>" --status "Triaged: <pointed|structural>. <one sentence why>"\`
+\`lanes log ${c.id} "Triage: <pointed|structural>. <root cause or what's involved, 2-4 sentences, with file paths>"\`
+
+# Step 2a: structural → hand to Hari and stop
+
+1. Write a short spec to a temp file and save it: \`lanes card update ${c.id} --spec-file <file>\`. Keep Hari's original text at the top under "Report", then: what's involved (files, models, contracts), why it's structural, the approach you'd recommend, and the evidence plan.
+2. Ask each open question with a recommended default: \`lanes ask ${c.id} "<question> (default: <choice>)" --choices "a,b"\`.
+3. Move it: \`lanes card update ${c.id} --lane Spec --status "Triaged: structural. <what Hari needs to decide>"\`.
+4. End the run with a two-line summary. Change no code.
+
+# Step 2b: pointed → fix it, land it, ship it if the coast is clear
+
+Hari has given standing permission for this path: a pointed fix found by a Lanes auto-agent is built, landed on main and pushed to TestFlight without the decisions and evidence gates, but only when nothing else is in flight (step 7). That is the one exception to "don't run push_to_testflight.py unless Hari asks". Everything else in docs-for-md/workflow.md §4 and AGENTS.md applies: build only with ./build.sh, test only with ./run_ui_test.sh, no raw xcodebuild or fastlane, \`#if DEBUG\` guards on test-only seeds, minimal scoped changes.
+
+1. \`lanes card update ${c.id} --lane Building --status "Pointed fix: queued for a lane."\`
+2. **Get a lane.** Run \`scripts/lane_ready.sh\`. If none is READY, run \`FFFT_LANE_POLL_SEC=60 scripts/lane_ready.sh --wait\` with a 10-minute Bash timeout, and repeat it until a lane is READY (a timeout just means keep waiting). Lanes are \`/Users/harirajaraman/dev/iso/ffft-lane-<n>\`. Take the lane by cutting your branch in it straight away, which marks it busy for everyone else: \`cd <lane> && git fetch -q origin main && git switch -c item/lanes-${c.id}-<slug> origin/main\`. Do all your work in the lane: prefix every command with \`cd <lane> &&\` and use absolute paths. Never edit ${repo} itself.
+3. \`lanes card update ${c.id} --status "Pointed fix: building in lane-<n>." --branch item/lanes-${c.id}-<slug>\`
+4. **Fix it.** Write a failing test first when the bug is testable (unit tests: \`./run_ui_test.sh ffftTests/<Class>/<test>\`). Make the change. Commit as you go. \`./build.sh\` and \`./run_ui_test.sh\` wait for the machine-wide build lock themselves; if a Bash call times out while waiting, check \`scripts/build_lane.sh status\` and run it again.
+5. **Evidence.** Run the targeted tests until green. For a visible change, take a screenshot on the lane's simulator and attach it: \`lanes attach ${c.id} <png>\`. Log what changed and the test results: \`lanes log ${c.id} "…"\`.
+6. **Land it.** In the lane: \`git fetch origin main && git rebase origin/main\`, run \`./build.sh\` and your targeted tests once more, then \`git push origin HEAD:main\`. If the push is rejected because main moved, rebase and retry. If \`cloudflare/\` changed, deploy the worker as the repo docs describe. Then hand the lane back: \`git switch --detach origin/main\` (after a fetch) and confirm \`scripts/lane_ready.sh\` reports it READY.
+7. **TestFlight, only if nothing else is in flight.** Something else is in flight if any of these is true:
+   - \`lanes list --project ${p.key} --json\` shows another card (not #${c.id}) in Design, Decisions, Building, Evidence or Approved whose status doesn't start with "Paused:" or "Blocked:".
+   - \`lanes agents --json\` shows another auto-agent running (not card #${c.id}).
+   - \`scripts/build_lane.sh status\` shows anyone else holding or waiting for the build lock.
+   - \`scripts/lane_ready.sh\` reports a lane busy.
+   - ${repo} isn't on \`main\`, has uncommitted changes, or \`git -C ${repo} pull --ff-only\` fails.
+
+   If anything is in flight: \`lanes card update ${c.id} --lane "${onMain}" --status "On main (<short sha>). Rides with the next TestFlight push; <what was in flight>."\` and stop.
+   Otherwise: \`cd ${repo} && git pull --ff-only && python3 scripts/push_to_testflight.py\` (read docs-for-md/cli-tools.md first for its known altool quirk), then \`lanes card update ${c.id} --lane Shipped --status "Shipped in <version> (<build>)."\`
+
+# If you get stuck
+
+If a product question comes up, a test you didn't touch is failing, the build is broken on main, or anything is ambiguous: commit your work on the item branch, hand the lane back (detached at origin/main, READY), ask on the card with \`lanes ask ${c.id} "…" --choices "…"\`, set \`--status "Blocked: <why>. Work is on <branch>."\`, and end the run. Never leave a lane on your branch or dirty.
+
+End every run with a short final message: the triage verdict, what you did, where things stand (lane, branch, sha, build number), and anything untested.`;
+}

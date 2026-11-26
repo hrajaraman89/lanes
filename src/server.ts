@@ -5,6 +5,7 @@ import { renderMarkdown } from "./md";
 import { advertise } from "./mdns";
 import { cardBrief } from "./brief";
 import * as testflight from "./testflight";
+import * as agents from "./agents";
 
 const PORT = Number(process.env.LANES_PORT ?? 4747);
 const HOST = process.env.LANES_HOST ?? "0.0.0.0";
@@ -44,6 +45,10 @@ const sseClients = new Set<ReadableStreamDefaultController>();
 const enc = new TextEncoder();
 
 store.onEvent((e) => {
+  // Every new human-captured card (page, phone, email, TestFlight) gets a triage agent if the project has them on.
+  if (e.card_id && e.actor === "human" && (e.kind === "backlog_added" || e.kind === "created")) {
+    try { agents.onCardAdded(e.card_id); } catch (err) { console.error("auto-agent:", err); }
+  }
   const msg = enc.encode(`id: ${e.id}\nevent: change\ndata: ${JSON.stringify(e)}\n\n`);
   for (const c of sseClients) { try { c.enqueue(msg); } catch { sseClients.delete(c); } }
   for (const w of waiters) {
@@ -93,10 +98,15 @@ async function api(req: Request, url: URL): Promise<Response> {
     if (m === "GET") {
       const c = store.getCardFull(id);
       if (!c) throw new store.HttpError(404, `card ${id} not found`);
-      return json(url.searchParams.has("html") ? { ...c, spec_html: renderMarkdown(c.spec) } : c);
+      const withAgent = { ...c, agent: agents.latestForCard(id) };
+      return json(url.searchParams.has("html") ? { ...withAgent, spec_html: renderMarkdown(c.spec) } : withAgent);
     }
     if (m === "PATCH") return json(store.updateCard(id, await body(req), actor));
-    if (m === "DELETE") { store.deleteCard(id); return json({ ok: true }); }
+    if (m === "DELETE") {
+      try { agents.stop(id); } catch {}
+      store.deleteCard(id);
+      return json({ ok: true });
+    }
   }
   if ((r = p.match(/^\/api\/cards\/(\d+)\/brief$/)) && m === "GET")
     return new Response(cardBrief(Number(r[1]), server.port!), { headers: { "content-type": "text/markdown; charset=utf-8" } });
@@ -189,8 +199,20 @@ async function api(req: Request, url: URL): Promise<Response> {
     });
   }
 
+  if (p === "/api/agents" && m === "GET") return json(agents.listAgents(url.searchParams.has("all")));
+  if ((r = p.match(/^\/api\/cards\/(\d+)\/agent$/)) && m === "POST") return json(agents.enqueue(Number(r[1]), "manual", actor), 201);
+  if ((r = p.match(/^\/api\/cards\/(\d+)\/agent\/stop$/)) && m === "POST") return json(agents.stop(Number(r[1])));
+  if ((r = p.match(/^\/api\/cards\/(\d+)\/agent\/log$/)) && m === "GET")
+    return json(agents.readableLog(Number(r[1]), Number(url.searchParams.get("agent")) || undefined, Number(url.searchParams.get("max")) || 300));
+  if ((r = p.match(/^\/api\/projects\/([^/]+)\/auto$/)) && m === "POST")
+    return json(agents.setAuto(decodeURIComponent(r[1]), !!(await body(req)).enabled));
+
   if (p === "/api/testflight" && m === "GET") return json(testflight.status());
-  if (p === "/api/testflight/poll" && m === "POST") return json(await testflight.pollAll());
+  if (p === "/api/testflight/poll" && m === "POST") {
+    const b = await req.json().catch(() => ({}));
+    if (b.since) testflight.rewind(String(b.since));
+    return json(await testflight.pollAll());
+  }
   if ((r = p.match(/^\/api\/projects\/([^/]+)\/testflight$/)) && m === "POST") {
     const b = await body(req);
     return json(testflight.configureProject(decodeURIComponent(r[1]), b.bundle_id || null));
@@ -239,6 +261,7 @@ function lanIPs(): string[] {
 console.log(`Lanes running on port ${server.port}${TOKEN ? " (token required)" : " (no token: LAN only, never expose to the internet)"}`);
 console.log(`  local: http://localhost:${server.port}`);
 testflight.startPoller();
+agents.startRunner();
 const mdnsHost = HOST === "127.0.0.1" || HOST === "localhost" ? null : advertise(server.port!);
 if (mdnsHost) console.log(`  phone: http://${mdnsHost}:${server.port}`);
 for (const ip of lanIPs()) console.log(`  phone: http://${ip}:${server.port}`);
