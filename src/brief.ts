@@ -77,6 +77,11 @@ ${c.spec?.trim() || "(no text)"}
 ${c.attachments.length ? `\nAttachments (Read each one; screenshots are the bug report):\n${c.attachments.map((a: any) => `- ${a.local_path}`).join("\n")}\n` : ""}
 Full card: \`lanes card get ${c.id} --json\`. Board lanes: ${lanes}.
 
+# Hard rules
+
+- ${repo} is the primary checkout that other sessions share. Never change files in it: no edits, no \`git checkout\`/\`reset\`/\`stash\`, no builds there. File edits inside it are blocked for you anyway. All code changes happen in a build lane (step 2b).
+- Triage and design are read-only. The first file you change is in your lane, after you've claimed it.
+
 # Step 1: triage (read-only, aim for under 15 minutes)
 
 Read AGENTS.md (CLAUDE.md) and docs-for-md/workflow.md, then only the area docs you need. Find the code involved. Decide:
@@ -88,12 +93,14 @@ Record it right away:
 \`lanes card update ${c.id} --title "<clear, specific title>" --status "Triaged: <pointed|structural>. <one sentence why>"\`
 \`lanes log ${c.id} "Triage: <pointed|structural>. <root cause or what's involved, 2-4 sentences, with file paths>"\`
 
-# Step 2a: structural → hand to Hari and stop
+# Step 2a: structural → spec, design, then Hari's decisions
 
-1. Write a short spec to a temp file and save it: \`lanes card update ${c.id} --spec-file <file>\`. Keep Hari's original text at the top under "Report", then: what's involved (files, models, contracts), why it's structural, the approach you'd recommend, and the evidence plan.
-2. Ask each open question with a recommended default: \`lanes ask ${c.id} "<question> (default: <choice>)" --choices "a,b"\`.
-3. Move it: \`lanes card update ${c.id} --lane Spec --status "Triaged: structural. <what Hari needs to decide>"\`.
-4. End the run with a two-line summary. Change no code.
+Spec and Design aren't gates; Hari's gates are Decisions and Evidence. So carry a structural card through both, read-only, then stop for him:
+
+1. **Spec.** \`lanes card update ${c.id} --lane Spec --status "Triaged: structural. Writing the spec."\` Write the spec to a temp file (outside ${repo}) and save it with \`lanes card update ${c.id} --spec-file <file>\`. Keep Hari's original text at the top under "Report", then: what's involved (files, models, contracts) and why it's structural.
+2. **Design.** \`lanes card update ${c.id} --lane Design --status "Design pass in progress."\` Do the design pass from docs-for-md/workflow.md §2: root cause with confidence and evidence, the proposed change (files touched and size), the evidence plan (tests red → green, screenshots). For a UX change, write an HTML mockup to a temp file and attach it with \`lanes attach ${c.id} <file.html>\`. Add the design to the spec (save it again).
+3. **Decisions.** Ask each open question with a recommended default: \`lanes ask ${c.id} "<question> (default: <choice>)" --choices "a,b"\`. Then \`lanes card update ${c.id} --lane Decisions --status "Design ready. <what Hari needs to decide, one sentence>"\`.
+4. End the run with a short summary. Change no code. When Hari answers and moves the card on, this session is resumed with his update.
 
 # Step 2b: pointed → fix it, land it, ship it if the coast is clear
 
@@ -120,4 +127,28 @@ Hari has given standing permission for this path: a pointed fix found by a Lanes
 If a product question comes up, a test you didn't touch is failing, the build is broken on main, or anything is ambiguous: commit your work on the item branch, hand the lane back (detached at origin/main, READY), ask on the card with \`lanes ask ${c.id} "…" --choices "…"\`, set \`--status "Blocked: <why>. Work is on <branch>."\`, and end the run. Never leave a lane on your branch or dirty.
 
 End every run with a short final message: the triage verdict, what you did, where things stand (lane, branch, sha, build number), and anything untested.`;
+}
+
+/** Message for resuming a card's own session after Hari acts on the card. */
+export function resumePrompt(id: number, what: string): string {
+  const c = store.getCardFull(id);
+  if (!c) throw new store.HttpError(404, `card ${id} not found`);
+  const p = store.getProject(c.project_id)!;
+  const answered = c.questions.filter((q: any) => q.answer).map((q: any) => `- ${q.text} → ${q.answer}`).join("\n");
+  const open = c.questions.filter((q: any) => !q.answer).map((q: any) => `- ${q.text}`).join("\n");
+  const comments = c.events.filter((e: any) => e.kind === "commented" && e.actor === "human").slice(0, 3).map((e: any) => `- ${e.payload.text}`).join("\n");
+  return `Update from Hari on card #${c.id} ("${c.title}"): ${what}
+
+The card is now in ${c.lane}.${answered ? `\nAnswered questions:\n${answered}` : ""}${open ? `\nStill open:\n${open}` : ""}${comments ? `\nHis latest comments (newest first):\n${comments}` : ""}
+
+Carry on under the same rules as your original brief (lanes, build lock, never touching ${p.repo_path}, keeping the card current). What to do now depends on where he moved it:
+
+- **Into Building** (from Decisions): build it as in step 2b, items 2 to 5 (get a lane, cut item/lanes-${c.id}-<slug>, fix with his answers applied, tests, evidence). Then, instead of landing, publish the evidence on the card (\`lanes attach\` screenshots, \`lanes log\` the test results and what's untested), commit, hand the lane back READY with your work on the branch, move the card to Evidence with a status that says what to look at, and end.
+- **Evidence → Building:** he rejected it. His comment says what to change. Re-take a lane, cut a fresh branch from your item branch (\`git switch -c <new> <item branch>\`, then rebase on origin/main), fix, re-test, update the evidence, move it back to Evidence, and end.
+- **Evidence → Approved:** land and ship it: step 2b items 6 and 7 (rebase, build and test once, push to main, hand the lane back, then TestFlight only if nothing else is in flight, otherwise On main).
+- **Back into Spec or Design:** redo that stage with his comments, then continue to Decisions as in step 2a.
+- **Just a comment:** treat it as his instruction for this card and act on it.
+- **Anything else** (for example straight to Shipped or Backlog): do nothing to the code; log what you saw and end.
+
+End with a short summary of what you did and where things stand.`;
 }

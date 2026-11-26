@@ -2,11 +2,10 @@
 // (`claude -p`) in the project's repo. The run triages the card (pointed fix vs structural) and, for a
 // pointed fix, does it end to end per the repo's workflow. Runs are detached child processes, so they
 // survive a Lanes restart; Lanes tracks them by pid and reads the outcome from their stream-json log.
-import { spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import * as store from "./db";
-import { agentBrief } from "./brief";
+import { agentBrief, resumePrompt } from "./brief";
 
 const MAX_RUNNING = Number(process.env.LANES_AGENT_MAX ?? 2);
 const MAX_HOURS = Number(process.env.LANES_AGENT_MAX_HOURS ?? 4);
@@ -33,9 +32,15 @@ CREATE INDEX IF NOT EXISTS idx_agents_card ON agents(card_id);
 CREATE INDEX IF NOT EXISTS idx_agents_state ON agents(state);
 `);
 
+for (const [col, def] of [["resume_uuid", "TEXT"], ["prompt", "TEXT"]]) {
+  const cols = store.db.query("PRAGMA table_info(agents)").all() as { name: string }[];
+  if (!cols.some((c) => c.name === col)) store.db.exec(`ALTER TABLE agents ADD COLUMN ${col} ${def}`);
+}
+
 export type Agent = {
   id: number; card_id: number; state: string; session_uuid: string | null; pid: number | null; log_path: string | null;
   reason: string | null; summary: string | null; created_at: string; started_at: string | null; ended_at: string | null;
+  resume_uuid: string | null; prompt: string | null;
 };
 
 export const autoEnabled = (p: store.Project) => !!(p.meta as any).auto_agent?.enabled;
@@ -74,6 +79,28 @@ export function enqueue(cardId: number, reason: string, actor: store.Actor = "sy
   return latestForCard(cardId)!;
 }
 
+/**
+ * Hari acted on a card an agent owns (moved it, or commented): resume that card's session with the update.
+ * Queued behind a run that's still going on the same card.
+ */
+export function onHumanAction(e: { card_id: number | null; kind: string; actor: string; payload: any }) {
+  if (!e.card_id || e.actor !== "human" || !["lane_moved", "commented"].includes(e.kind)) return;
+  const c = store.getCard(e.card_id);
+  if (!c) return;
+  const p = store.getProject(c.project_id)!;
+  if (!autoEnabled(p)) return;
+  const last = store.db.query("SELECT * FROM agents WHERE card_id = ? AND session_uuid IS NOT NULL ORDER BY id DESC LIMIT 1").get(c.id) as Agent | null;
+  if (!last?.session_uuid) return;
+  if (e.kind === "lane_moved" && /^backlog$/i.test(e.payload.to)) return;
+  const what = e.kind === "lane_moved" ? `he moved it from ${e.payload.from} to ${e.payload.to}.` : `he commented: "${e.payload.text}"`;
+  // Fold a move that follows a comment (Send back) into one resume: drop a resume still waiting in the queue.
+  store.db.query("DELETE FROM agents WHERE card_id = ? AND state = 'queued' AND resume_uuid IS NOT NULL").run(c.id);
+  store.db.query("INSERT INTO agents (card_id, reason, resume_uuid, prompt) VALUES (?, ?, ?, ?)")
+    .run(c.id, e.kind === "lane_moved" ? `moved to ${e.payload.to}` : "comment", last.session_uuid, resumePrompt(c.id, what));
+  store.addCardEvent(c.id, "agent_queued", "system", { reason: "resume", what });
+  queueMicrotask(tick);
+}
+
 /** Called for every new human-captured card. */
 export function onCardAdded(cardId: number) {
   const c = store.getCard(cardId);
@@ -96,32 +123,47 @@ function childEnv(cardId: number): Record<string, string> {
   return env;
 }
 
+/**
+ * Launches `claude` fully detached from this server: own session (setsid), parent re-homed to launchd,
+ * output appended to the run's log. Nothing that stops Lanes (Ctrl-C, a tool killing its process tree
+ * or group) can take a run down with it. Returns the claude pid.
+ */
+function launch(args: string[], cwd: string, env: Record<string, string>, log: string): number | null {
+  const script = 'nohup perl -MPOSIX -e "POSIX::setsid(); exec @ARGV" "$@" >>"$LANES_LOG" 2>&1 </dev/null & echo $!';
+  const r = Bun.spawnSync(["/bin/sh", "-c", script, "sh", CLAUDE, ...args], { cwd, env: { ...env, LANES_LOG: log } });
+  const pid = Number(r.stdout.toString().trim());
+  return Number.isFinite(pid) && pid > 0 ? pid : null;
+}
+
+/** Permission rules for every run: no file edits inside the primary checkout (work happens in build lanes). */
+function settingsFor(repo: string): string {
+  const abs = "/" + repo.replace(/\/+$/, "");
+  return JSON.stringify({ permissions: { deny: [`Edit(${abs}/**)`] } });
+}
+
 function start(a: Agent) {
   const c = store.getCard(a.card_id);
   if (!c) { finish(a, "failed", "card was deleted"); return; }
   const p = store.getProject(c.project_id)!;
-  const uuid = crypto.randomUUID();
+  const resume = a.resume_uuid;
+  const uuid = resume ?? crypto.randomUUID();
   const log = join(LOG_DIR, `card-${c.id}-run-${a.id}.jsonl`);
-  const brief = agentBrief(c.id, uuid);
-  const fd = openSync(log, "a");
-  try {
-    const child = spawn(
-      CLAUDE,
-      ["-p", brief, "--session-id", uuid, "--name", `Lanes #${c.id}: ${c.title}`.slice(0, 80),
-       "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits", "--allowedTools", ...TOOLS],
-      { cwd: p.repo_path!, detached: true, stdio: ["ignore", fd, fd], env: childEnv(c.id) },
-    );
-    child.on("error", (e) => finish(getAgent(a.id)!, "failed", `could not start claude: ${e.message}`));
-    child.unref();
-    store.db.query("UPDATE agents SET state = 'running', session_uuid = ?, pid = ?, log_path = ?, started_at = ? WHERE id = ?")
-      .run(uuid, child.pid ?? null, log, new Date().toISOString(), a.id);
-    // Record the run's session on the card (keep a desktop local_… id first if one is there).
-    const ids = (c.session_id ?? "").split(/\s+/).filter((x) => x && !/^[0-9a-f-]{36}$/.test(x));
-    store.db.query("UPDATE cards SET session_id = ? WHERE id = ?").run([...ids, uuid].join(" "), c.id);
-    store.addCardEvent(c.id, "agent_started", "system", { agent_id: a.id, session: uuid });
-  } finally {
-    closeSync(fd);
-  }
+  const prompt = a.prompt ?? agentBrief(c.id, uuid);
+  const args = [
+    "-p", prompt,
+    ...(resume ? ["--resume", resume] : ["--session-id", uuid, "--name", `Lanes #${c.id}: ${c.title}`.slice(0, 80)]),
+    "--output-format", "stream-json", "--verbose",
+    "--permission-mode", "acceptEdits", "--allowedTools", ...TOOLS,
+    "--settings", settingsFor(p.repo_path!),
+  ];
+  const pid = launch(args, p.repo_path!, childEnv(c.id), log);
+  if (!pid) { finish(a, "failed", `could not start ${CLAUDE}`); return; }
+  store.db.query("UPDATE agents SET state = 'running', session_uuid = ?, pid = ?, log_path = ?, started_at = ? WHERE id = ?")
+    .run(uuid, pid, log, new Date().toISOString(), a.id);
+  // Record the run's session on the card (keep a desktop local_… id first if one is there).
+  const ids = (c.session_id ?? "").split(/\s+/).filter((x) => x && !/^[0-9a-f-]{36}$/.test(x));
+  store.db.query("UPDATE cards SET session_id = ? WHERE id = ?").run([...ids, uuid].join(" "), c.id);
+  store.addCardEvent(c.id, "agent_started", "system", { agent_id: a.id, session: uuid, resumed: !!resume });
 }
 
 const getAgent = (id: number) => store.db.query("SELECT * FROM agents WHERE id = ?").get(id) as Agent | null;
@@ -209,6 +251,8 @@ export function tick() {
     if (queued.length && !authOk()) return;
     for (const a of queued) {
       if (running >= MAX_RUNNING) break;
+      // Never two runs on one card (they'd share a session).
+      if (store.db.query("SELECT 1 FROM agents WHERE card_id = ? AND state = 'running'").get(a.card_id)) continue;
       start(a);
       running++;
     }

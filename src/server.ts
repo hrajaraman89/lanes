@@ -49,6 +49,7 @@ store.onEvent((e) => {
   if (e.card_id && e.actor === "human" && (e.kind === "backlog_added" || e.kind === "created")) {
     try { agents.onCardAdded(e.card_id); } catch (err) { console.error("auto-agent:", err); }
   }
+  try { agents.onHumanAction(e); } catch (err) { console.error("auto-agent resume:", err); }
   const msg = enc.encode(`id: ${e.id}\nevent: change\ndata: ${JSON.stringify(e)}\n\n`);
   for (const c of sseClients) { try { c.enqueue(msg); } catch { sseClients.delete(c); } }
   for (const w of waiters) {

@@ -273,7 +273,7 @@ export function updateCard(
 
 // ---------- waiting on Hari ----------
 /** Lanes whose exit is Hari's move (per the default playbook). Projects can override with meta.human_lanes. */
-const DEFAULT_HUMAN_LANES = ["Spec", "Decisions", "Evidence"];
+const DEFAULT_HUMAN_LANES = ["Decisions", "Evidence"];
 
 /** Why a card is waiting on Hari (empty = it isn't). */
 export function waitingReasons(c: Card & { agent_state?: string | null }, p: Project): string[] {
@@ -349,8 +349,8 @@ export function claimCard(cardId: number, session: string, actor: Actor) {
 export const DEFAULT_PLAYBOOK = `| Lane | What the card's session does | Who moves it on |
 |---|---|---|
 | **Backlog** | Nothing yet (it has no session). | Hari, or the orchestrator when triaging |
-| **Spec** | Write the spec into the card (\`lanes card update --spec-file\`). Ask anything unclear with \`lanes ask\` (give choices when you can). Keep the status note current. | **Hari** → Design |
-| **Design** | Make the design: mockups or a design note, published as an artifact and linked with \`lanes link add\`. | **You** → Decisions when the design is ready |
+| **Spec** | Write the spec into the card (\`lanes card update --spec-file\`). Keep the status note current. | **You** → Design as soon as the spec is written |
+| **Design** | Design pass, read-only: root cause, proposed change (files and size), an HTML mockup for UX changes, evidence plan. Put it in the card's spec or a linked artifact. | **You** → Decisions when the design is ready |
 | **Decisions** | Turn every open choice into a \`lanes ask\` question with choices. Apply the answers to the spec/design. | **Hari** → Building |
 | **Building** | Build it on a branch or worktree per the repo's rules (read its CLAUDE.md). Record the branch with \`lanes card update --branch\`. Run the tests. | **You** → Evidence when it's done and green |
 | **Evidence** | Publish evidence (screenshots, test results) as an artifact, link it, attach key screenshots with \`lanes attach\`. | **Hari** → Approved, or back to Building with a comment |
