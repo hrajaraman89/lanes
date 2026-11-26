@@ -2,6 +2,7 @@ import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import * as store from "./db";
 import { renderMarkdown } from "./md";
+import { advertise } from "./mdns";
 
 const PORT = Number(process.env.LANES_PORT ?? 4747);
 const HOST = process.env.LANES_HOST ?? "0.0.0.0";
@@ -213,4 +214,6 @@ function lanIPs(): string[] {
 
 console.log(`Lanes running on port ${server.port}${TOKEN ? " (token required)" : " (no token: LAN only, never expose to the internet)"}`);
 console.log(`  local: http://localhost:${server.port}`);
+const mdnsHost = HOST === "127.0.0.1" || HOST === "localhost" ? null : advertise(server.port!);
+if (mdnsHost) console.log(`  phone: http://${mdnsHost}:${server.port}`);
 for (const ip of lanIPs()) console.log(`  phone: http://${ip}:${server.port}`);

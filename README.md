@@ -16,6 +16,7 @@ It listens on `0.0.0.0:4747` and prints the URLs:
 ```
 Lanes running on port 4747 (no token: LAN only, never expose to the internet)
   local: http://localhost:4747
+  phone: http://lanes.local:4747
   phone: http://192.168.1.86:4747
 ```
 
@@ -28,13 +29,14 @@ Data lives in `data/` (git-ignored): `data/lanes.db` and uploaded files under `d
 | `LANES_DB` | `./data/lanes.db` | Attachments go next to it |
 | `LANES_TOKEN` | unset | Optional shared token, see Security |
 | `LANES_DEFAULT_PROJECT` | oldest project | Where backlog items without a project go |
+| `LANES_MDNS_NAME` | `lanes` | Bonjour name to advertise (`lanes` → `lanes.local`); empty disables it |
 
 `bun run dev` restarts on file changes.
 
 ## Phone access
 
 1. Mac and phone on the same Wi-Fi.
-2. Open the `phone:` URL the server printed in Safari. The first time, macOS may ask whether `bun` may accept incoming connections; allow it.
+2. Open **http://lanes.local:4747** in Safari. The server advertises that name over Bonjour using macOS's built-in `dns-sd`. It points at the Mac's current Wi-Fi IP and re-registers within 30 seconds if the IP changes, so the URL keeps working after a DHCP renewal or a network switch. The raw IP URL also works. So does the Mac's own `<hostname>.local`. The first time, macOS may ask whether `bun` may accept incoming connections; allow it.
 3. Share → Add to Home Screen gives it an app icon.
 
 On a phone you see one lane at a time. Tap a lane pill or swipe left/right on the board to switch. Desktop widths (900px and up) show the lanes as columns, and you can drag cards between them. "Project links" under the lane pills holds the project's own artifacts and sessions.
