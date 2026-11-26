@@ -87,8 +87,33 @@ async function route() {
 }
 
 // ---------- board ----------
+async function loadWaiting() {
+  state.waiting = await api("GET", "/api/waiting").catch(() => state.waiting || []);
+  renderWaiting();
+}
+
+function renderWaiting() {
+  const el = $("#waiting");
+  const items = state.waiting || [];
+  el.hidden = !state.projects.length;
+  const many = new Set(items.map((c) => c.project_key)).size > 1 || state.projects.length > 1;
+  const collapsed = store.get("lanes-waiting-collapsed") === "1";
+  el.innerHTML = `<details ${collapsed ? "" : "open"}>
+    <summary><span class="wtitle">Waiting on you</span><span class="wcount ${items.length ? "has" : ""}">${items.length}</span></summary>
+    ${items.length
+      ? `<div class="wlist">${items.map((c) => `<a class="witem" href="#/${encodeURIComponent(c.project_key)}/${c.id}">
+          <span class="wt">${esc(c.title)}</span>
+          <span class="wmeta">${c.reasons.map((r) => `<span class="badge ${/question|blocked/.test(r) ? "" : "soft"}">${esc(r)}</span>`).join("")}
+            <span class="chip">${esc(c.lane)}</span>${many ? `<span>${esc(c.project)}</span>` : ""}<span>#${c.id}</span></span>
+        </a>`).join("")}</div>`
+      : `<div class="wempty">Nothing needs you right now.</div>`}
+  </details>`;
+  el.querySelector("details").addEventListener("toggle", (e) => store.set("lanes-waiting-collapsed", e.target.open ? null : "1"));
+}
+
 async function loadBoard() {
   if (!state.project) { renderBoard(); return; }
+  loadWaiting();
   state.cards = await api("GET", `/api/cards?project=${encodeURIComponent(state.project.key)}`);
   const saved = store.get(`lanes-lane:${state.project.key}`);
   if (!state.lane || !state.project.lanes.includes(state.lane)) {
@@ -222,6 +247,33 @@ async function loadCard() {
   openSheet();
 }
 
+// The top-of-card panel for a card that's waiting on Hari: why, what to look at, latest update, the decision.
+function yourMove(c) {
+  if (!c.waiting?.length) return "";
+  const lane = c.lane.toLowerCase();
+  const i = c.lanes.indexOf(c.lane);
+  const next = c.lanes[i + 1];
+  const keyword = { evidence: "evidence", decisions: "decision", design: "design", spec: "spec" }[lane] || lane;
+  const relevant = [...c.links].reverse().filter((l) => l.label.toLowerCase().includes(keyword));
+  const images = c.attachments.filter((a) => a.mime.startsWith("image/")).slice(-4);
+  const latest = c.events.find((e) => e.actor !== "human" && (e.kind === "commented" || (e.kind === "updated" && e.payload.status)));
+  const latestText = latest ? (latest.kind === "commented" ? latest.payload.text : latest.payload.status) : c.status;
+  const evidence = lane === "evidence";
+  const back = c.lanes.find((l) => l.toLowerCase() === "building") || c.lanes[i - 1];
+  return `<section class="yourmove">
+    <div class="ym-head">Your move <span class="ym-why">${c.waiting.map(esc).join(" · ")}</span></div>
+    ${relevant.length ? `<div class="ym-links">${relevant.map((l, k) => `<a class="btn ${k === 0 ? "primary" : ""}" href="${esc(l.url)}" target="_blank" rel="noopener">Open ${esc(l.label)} ↗</a>`).join("")}</div>` : ""}
+    ${images.length ? `<div class="ym-shots">${images.map((a) => `<a href="${fileURL(a)}" target="_blank" rel="noopener"><img src="${fileURL(a)}" alt="${esc(a.filename)}" loading="lazy"></a>`).join("")}</div>` : ""}
+    ${latestText ? `<div class="ym-latest"><span class="ym-label">Latest${latest ? ` · ${ago(latest.created_at)}` : ""}</span>${esc(latestText)}</div>` : ""}
+    ${c.questions.some((q) => !q.answer) ? `<div class="ym-note">Answer the open questions below.</div>` : ""}
+    <div class="ym-actions">
+      ${evidence && next ? `<button class="btn primary" data-move="${esc(next)}">Approve → ${esc(next)}</button>
+        <button class="btn" data-sendback="${esc(back)}">Send back → ${esc(back)}</button>`
+        : next && !/blocked/.test(c.waiting.join(" ")) ? `<button class="btn primary" data-move="${esc(next)}">Move to ${esc(next)} →</button>` : ""}
+    </div>
+  </section>`;
+}
+
 function agentSection(c) {
   const a = c.agent;
   if (!a) return "";
@@ -323,15 +375,16 @@ function renderDetail() {
       ${c.source && c.source !== "import" ? `<span>· via ${esc(c.source)}${c.source_from ? ` from ${esc(c.source_from)}` : ""}</span>` : ""}
       ${c.branch ? `<span class="session">${esc(c.branch)}</span>` : ""}</div>
     ${sessionControls(c.session_id, c)}
+    ${yourMove(c)}
     ${agentSection(c)}
     ${c.status ? `<section class="block"><h3>Status</h3><div class="status-note">${esc(c.status)}</div></section>` : ""}
     ${open.length ? `<section class="block"><h3>Open questions (${open.length})</h3>${open.map(qHTML).join("")}</section>` : ""}
+    ${c.links.length ? `<section class="block"><h3>Links</h3><div class="links">
+      ${[...c.links].reverse().map((l) => `<a href="${esc(l.url)}" target="_blank" rel="noopener"><span>${esc(l.label)}</span><small>${esc(l.url.replace(/^https?:\/\//, ""))}</small></a>`).join("")}
+    </div></section>` : ""}
     <section class="block"><h3>Move to</h3><div class="move">
       ${c.lanes.map((l) => `<button class="btn" data-move="${esc(l)}" aria-pressed="${l === c.lane}">${esc(l)}</button>`).join("")}
     </div></section>
-    ${c.links.length ? `<section class="block"><h3>Links</h3><div class="links">
-      ${c.links.map((l) => `<a href="${esc(l.url)}" target="_blank" rel="noopener"><span>${esc(l.label)}</span><small>${esc(l.url.replace(/^https?:\/\//, ""))}</small></a>`).join("")}
-    </div></section>` : ""}
     ${c.attachments.length ? `<section class="block"><h3>Attachments</h3><div class="atts">
       ${c.attachments.map((a) => a.mime.startsWith("image/")
         ? `<a href="${fileURL(a)}" target="_blank" rel="noopener"><img src="${fileURL(a)}" alt="${esc(a.filename)}" loading="lazy"></a>`
@@ -499,6 +552,15 @@ $("#sheet").addEventListener("click", async (e) => {
     toast("Answered");
     return refresh(state.card.id);
   }
+  const sb = t.closest("[data-sendback]");
+  if (sb) {
+    const box = $("#detail textarea[name=comment]");
+    const note = box?.value.trim();
+    if (!note) { box?.focus(); box?.scrollIntoView({ block: "center", behavior: "smooth" }); toast("Say what to change, then tap Send back again"); return; }
+    await api("POST", `/api/cards/${state.card.id}/comments`, { text: note });
+    box.value = "";
+    return moveCard(state.card.id, sb.dataset.sendback);
+  }
   if (t.closest("[data-agent-log]")) { state.showLog = !state.showLog; return renderDetail(); }
   if (t.closest("[data-agent-start]")) { await api("POST", `/api/cards/${state.card.id}/agent`, {}); toast("Agent queued"); return refresh(state.card.id); }
   if (t.closest("[data-agent-stop]")) { await api("POST", `/api/cards/${state.card.id}/agent/stop`, {}); toast("Agent stopped"); return refresh(state.card.id); }
@@ -550,7 +612,7 @@ function connect() {
     clearTimeout(timer);
     timer = setTimeout(async () => {
       if (!state.projects.some((p) => p.id === ev.project_id)) { state.projects = await api("GET", "/api/projects"); renderProjectPicker(); if (!state.project) return route(); }
-      if (ev.project_id === state.project?.id) refresh();
+      if (ev.project_id === state.project?.id) refresh(); else loadWaiting();
     }, 150);
   });
   es.onerror = () => { dot.classList.remove("live"); dot.title = "Reconnecting…"; };

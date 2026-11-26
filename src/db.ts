@@ -195,7 +195,7 @@ export function getCardFull(id: number) {
     .map(rowToEvent);
   const attachments = listAttachments(id);
   const project = getProject(card.project_id)!;
-  return { ...card, lanes: project.lanes, repo_path: project.repo_path, links, questions, attachments, events };
+  return { ...card, lanes: project.lanes, repo_path: project.repo_path, links, questions, attachments, events, waiting: waitingReasons(card, project) };
 }
 
 function resolveLane(p: Project, lane: string): string {
@@ -269,6 +269,38 @@ export function updateCard(
     if (patch.lane !== undefined && !opts.fromImport) maybeRequestSession(id, actor, "lane_moved");
     return getCard(id)!;
   })();
+}
+
+// ---------- waiting on Hari ----------
+/** Lanes whose exit is Hari's move (per the default playbook). Projects can override with meta.human_lanes. */
+const DEFAULT_HUMAN_LANES = ["Spec", "Decisions", "Evidence"];
+
+/** Why a card is waiting on Hari (empty = it isn't). */
+export function waitingReasons(c: Card & { agent_state?: string | null }, p: Project): string[] {
+  const human = ((p.meta as any).human_lanes as string[] | undefined) ?? DEFAULT_HUMAN_LANES;
+  const reasons: string[] = [];
+  if (c.open_questions) reasons.push(`${c.open_questions} question${c.open_questions > 1 ? "s" : ""}`);
+  if (/^Blocked:/i.test(c.status)) reasons.push("blocked");
+  const agentBusy = c.agent_state === "running" || c.agent_state === "queued";
+  if (!agentBusy && human.some((l) => l.toLowerCase() === c.lane.toLowerCase())) {
+    const i = p.lanes.indexOf(c.lane);
+    reasons.push(c.lane.toLowerCase() === "evidence" ? "review evidence" : `move on from ${c.lane}${p.lanes[i + 1] ? ` → ${p.lanes[i + 1]}` : ""}`);
+  }
+  return reasons;
+}
+
+export function waitingOnHuman(projectRef?: string) {
+  const projects = projectRef ? [getProject(projectRef)].filter(Boolean) as Project[] : listProjects();
+  const out: (Card & { reasons: string[] })[] = [];
+  for (const p of projects) {
+    for (const c of listCards({ project: p.key })) {
+      const reasons = waitingReasons(c, p);
+      if (reasons.length) out.push({ ...c, reasons });
+    }
+  }
+  // Questions and blocks first, then by most recently updated.
+  const rank = (c: { reasons: string[] }) => (c.reasons.some((r) => /question|blocked/.test(r)) ? 0 : 1);
+  return out.sort((a, b) => rank(a) - rank(b) || b.updated_at.localeCompare(a.updated_at));
 }
 
 // ---------- one session per card ----------
