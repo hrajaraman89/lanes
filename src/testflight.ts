@@ -45,15 +45,20 @@ export function status() {
 }
 
 // ---------- mapping (exported for tests) ----------
-const SKIP = new Set(["comment", "screenshots", "createdDate", "email"]);
+// Attributes worth showing on the card; Apple sends more (disk bytes, screen points, platform…).
+const SHOW: Record<string, string> = {
+  deviceModel: "Device", osVersion: "OS", connectionType: "Network", batteryPercentage: "Battery %",
+  appUptimeInMilliseconds: "App uptime (ms)", pairedAppleWatch: "Paired Watch", locale: "Locale", timeZone: "Time zone",
+};
 function details(a: Record<string, any>, buildLabel: string | null): string {
   const lines: string[] = [];
   if (buildLabel) lines.push(`- Build: ${buildLabel}`);
   if (a.email) lines.push(`- Tester: ${a.email}`);
   if (a.createdDate) lines.push(`- Sent: ${a.createdDate}`);
-  for (const [k, v] of Object.entries(a)) {
-    if (SKIP.has(k) || v === null || v === undefined || typeof v === "object") continue;
-    lines.push(`- ${k}: ${v}`);
+  for (const [k, label] of Object.entries(SHOW)) {
+    const v = a[k];
+    if (v === null || v === undefined || v === "" || typeof v === "object") continue;
+    lines.push(`- ${label}: ${v}`);
   }
   return lines.join("\n");
 }
@@ -76,13 +81,41 @@ export function mapScreenshot(sub: any, buildLabel: string | null) {
   };
 }
 
+/** Pulls the useful bits out of an Apple crash report. */
+export function parseCrash(log: string | null) {
+  if (!log) return null;
+  const line = (k: string) => log.match(new RegExp(`^${k}:\\s*(.+)$`, "m"))?.[1]?.trim();
+  const proc = line("Process")?.split(/\s+/)[0];
+  const thread = line("Triggered by Thread") ?? line("Crashed Thread");
+  const block = log.match(new RegExp(`^Thread ${thread ?? "\\d+"} Crashed:[^\\n]*\\n([\\s\\S]*?)(?:\\n[ \\t]*\\n|(?![\\s\\S]))`, "m"))?.[1] ?? "";
+  const frames = block.split("\n").filter((l) => /^\d+\s+\S/.test(l));
+  const symbol = (f: string) => f.replace(/^\d+\s+\S+\s+0x[0-9a-f]+\s+/, "").replace(/\s+\+\s+\d+.*$/, "").trim();
+  const binary = (f: string) => f.split(/\s+/)[1];
+  const mine = frames.find((f) => proc && binary(f) === proc) ?? frames.find((f) => !/^(lib|Swift|UIKit|Foundation|CoreFoundation|SwiftUI|SwiftData|dyld)/.test(binary(f) ?? ""));
+  return {
+    version: line("Version"),
+    exception: line("Exception Type"),
+    reason: line("Termination Reason"),
+    topFrame: mine ? symbol(mine) : null,
+    frames: frames.slice(0, 8).join("\n"),
+  };
+}
+
+const meaningful = (c?: string) => !!c && c.trim().length > 12 && !/^crash(ed)?\.?$/i.test(c.trim());
+
 export function mapCrash(sub: any, buildLabel: string | null, logText: string | null) {
   const a = sub.attributes ?? {};
+  const info = parseCrash(logText);
   const device = [a.deviceModel, a.osVersion && `iOS ${a.osVersion}`].filter(Boolean).join(", ");
+  const version = info?.version ?? buildLabel;
+  const auto = `Crash: ${info?.exception?.split(" ")[0] ?? "app crashed"}${info?.topFrame ? ` in ${info.topFrame}` : ""}${version ? ` (${version})` : ""}`;
+  const crashDetails = info
+    ? `\n- Exception: ${info.exception ?? "?"}${info.reason ? `\n- Termination: ${info.reason}` : ""}${info.topFrame ? `\n- Top app frame: ${info.topFrame}` : ""}${info.frames ? `\n\nCrashed thread:\n\n\`\`\`\n${info.frames}\n\`\`\`` : ""}`
+    : "";
   return {
     key: `tf-crash-${sub.id}`,
-    title: titleFrom(a.comment, `Crash${buildLabel ? ` in build ${buildLabel}` : ""}${device ? ` on ${device}` : ""}`),
-    text: `${(a.comment ?? "").trim() || "(no comment)"}\n\n**TestFlight crash report**\n${details(a, buildLabel)}${logText ? "\n\nThe crash log is attached." : "\n\nNo crash log was available yet."}`,
+    title: meaningful(a.comment) ? titleFrom(a.comment, auto) : auto.length > 90 ? auto.slice(0, 87) + "…" : auto,
+    text: `${meaningful(a.comment) ? a.comment.trim() + "\n\n" : ""}**TestFlight crash report**${device ? ` on ${device}` : ""}\n${details(a, version ?? null)}${crashDetails}${logText ? "\n\nThe full crash log is attached." : "\n\nNo crash log was available yet."}`,
     from: a.email ?? null,
     log: logText,
   };

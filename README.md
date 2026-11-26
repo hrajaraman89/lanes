@@ -163,7 +163,7 @@ The cursor is the event id. Pass the largest `id` you printed as `--since` on th
 Screenshot feedback you send from TestFlight (screenshot, markup, comment) and crash reports testers submit go to Apple, so this works off Wi-Fi. Every 10 minutes the server pulls new ones from the App Store Connect API. Each becomes a Backlog card (`via testflight`) with these parts:
 - the comment as the title and note;
 - build, tester, device and OS details;
-- the screenshots, or the crash log as a `.crash` file, attached.
+- the screenshots, or the crash log as a `.crash` file, attached. Crash cards are titled from the report itself, e.g. `Crash: EXC_BREAKPOINT in ExerciseMiniSet.id.getter (2.22.0 (20))`, and the note shows the crashed thread's top frames.
 
 Each card wakes `lanes wait` with `backlog_added`, the same as "+ Add". Cards are keyed by Apple's submission id (`tf-shot-…`, `tf-crash-…`), so polling never duplicates. The first poll imports the last 7 days.
 
@@ -174,7 +174,7 @@ Setup:
    LANES_ASC_ISSUER_ID=<Issuer ID shown above the keys list>
    LANES_ASC_KEY_PATH=/Users/you/.appstoreconnect/private_keys/AuthKey_XXXXXXXXXX.p8
    ```
-   Without these, it falls back to fastlane's `FASTLANE_API_ISSUER_ID` / `FASTLANE_API_KEY_PATH`. If neither is set, it uses the one key in `~/.appstoreconnect/private_keys`.
+   Without these, it falls back to fastlane's `FASTLANE_API_ISSUER_ID` / `FASTLANE_API_KEY_PATH`. If neither is set, it uses the one key in `~/.appstoreconnect/private_keys`. The Issuer ID must be the one shown on that page: a 401 "credentials invalid" error usually means the issuer and key don't belong together.
 2. `lanes testflight setup ffft --bundle-id com.hari.ffft`
 3. `lanes testflight poll` checks immediately. `lanes testflight status` shows the last poll and any error.
 
