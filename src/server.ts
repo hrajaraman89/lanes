@@ -109,7 +109,7 @@ async function api(req: Request, url: URL): Promise<Response> {
         agent: withAgent.agent ? { ...withAgent.agent, summary_html: md(withAgent.agent.summary) } : null,
         events: c.events.map((e: any) => e.actor === "human" ? e : {
           ...e,
-          payload: { ...e.payload, ...(e.payload?.text ? { text_html: md(e.payload.text) } : {}), ...(e.payload?.status ? { status_html: md(e.payload.status) } : {}) },
+          payload: { ...e.payload, ...(e.payload?.text ? { text_html: md(e.payload.text) } : {}), ...(e.payload?.status ? { status_html: md(e.payload.status) } : {}), ...(e.payload?.summary ? { summary_html: md(e.payload.summary) } : {}) },
         }),
         status_html: md(c.status),
       });

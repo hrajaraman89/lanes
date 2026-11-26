@@ -190,7 +190,7 @@ function resultOf(log: string | null): { ok: boolean; text: string } | null {
 function finish(a: Agent, state: string, summary: string) {
   store.db.query("UPDATE agents SET state = ?, summary = ?, ended_at = ? WHERE id = ?").run(state, summary.slice(0, 4000), new Date().toISOString(), a.id);
   if (!store.getCard(a.card_id)) return;
-  store.addCardEvent(a.card_id, "agent_finished", "system", { agent_id: a.id, state, summary: summary.slice(0, 600) });
+  store.addCardEvent(a.card_id, "agent_finished", "system", { agent_id: a.id, state, summary: summary.slice(0, 6000) });
   // An auth failure isn't the card's fault: re-queue it so it runs once the CLI is logged in again.
   if (state === "failed" && /Failed to authenticate|not logged in|Invalid API key|OAuth/i.test(summary)) {
     auth = { ok: false, checkedAt: Date.now(), detail: "The claude CLI isn't logged in. Run `claude auth login` in a terminal; queued cards start once it is." };

@@ -256,6 +256,8 @@ function yourMove(c) {
   const keyword = { evidence: "evidence", decisions: "decision", design: "design", spec: "spec" }[lane] || lane;
   const relevant = [...c.links].reverse().filter((l) => l.label.toLowerCase().includes(keyword));
   const images = c.attachments.filter((a) => a.mime.startsWith("image/")).slice(-4);
+  // Mockups, reports and other files Claude attached (newest first): the thing to review.
+  const docs = c.attachments.filter((a) => !a.mime.startsWith("image/")).reverse();
   const latest = c.events.find((e) => e.actor !== "human" && (e.kind === "commented" || (e.kind === "updated" && e.payload.status)));
   const latestText = latest ? (latest.kind === "commented" ? latest.payload.text : latest.payload.status) : c.status;
   const latestHTML = (latest ? (latest.kind === "commented" ? latest.payload.text_html : latest.payload.status_html) : c.status_html) || esc(latestText || "");
@@ -264,6 +266,7 @@ function yourMove(c) {
   return `<section class="yourmove">
     <div class="ym-head">Your move <span class="ym-why">${c.waiting.map(esc).join(" · ")}</span></div>
     ${relevant.length ? `<div class="ym-links">${relevant.map((l, k) => `<a class="btn ${k === 0 ? "primary" : ""}" href="${esc(l.url)}" target="_blank" rel="noopener">Open ${esc(l.label)} ↗</a>`).join("")}</div>` : ""}
+    ${docs.length ? `<div class="ym-links">${docs.map((a, k) => `<a class="btn ${k === 0 && !relevant.length ? "primary" : ""}" href="${fileURL(a)}" target="_blank" rel="noopener">${/html/.test(a.mime) ? "Open mockup" : "Open"} · ${esc(a.filename)} ↗</a>`).join("")}</div>` : ""}
     ${images.length ? `<div class="ym-shots">${images.map((a) => `<a href="${fileURL(a)}" target="_blank" rel="noopener"><img src="${fileURL(a)}" alt="${esc(a.filename)}" loading="lazy"></a>`).join("")}</div>` : ""}
     ${latestText ? `<div class="ym-latest"><span class="ym-label">Latest${latest ? ` · ${ago(latest.created_at)}` : ""}</span><div class="md">${latestHTML}</div></div>` : ""}
     ${c.questions.some((q) => !q.answer) ? `<div class="ym-note">Answer the open questions below.</div>` : ""}
@@ -334,17 +337,17 @@ const KIND_TEXT = {
   created: (p) => `created in ${esc(p.lane)}`,
   lane_moved: (p) => `moved ${esc(p.from)} → <b>${esc(p.to)}</b>`,
   answered: (p) => `answered “${esc(p.question)}”: <span class="txt">${esc(p.answer)}</span>`,
-  asked: (p) => `asked: <span class="txt">${esc(p.text)}</span>`,
+  asked: (p) => p.text_html ? `asked:<div class="txt md">${p.text_html}</div>` : `asked: <span class="txt">${esc(p.text)}</span>`,
   commented: (p) => p.text_html ? `<div class="txt md">${p.text_html}</div>` : `<span class="txt">${esc(p.text)}</span>`,
   backlog_added: (p) => `added to Backlog${p.source ? ` via ${esc(p.source)}` : ""}${p.attachments?.length ? ` with ${p.attachments.length} file${p.attachments.length > 1 ? "s" : ""}` : ""}`,
   needs_session: (p) => `requested a Claude session for this card${p.reason === "requested" ? "" : ` (entered ${esc(p.lane)})`}`,
   agent_queued: (p) => `queued the triage agent${p.reason === "manual" ? " (run by hand)" : ""}`,
   agent_started: (p) => `agent started (session <span class="session">${esc(p.session)}</span>)`,
-  agent_finished: (p) => `agent ${esc(p.state)}${p.summary ? `: <span class="txt">${esc(p.summary)}</span>` : ""}`,
+  agent_finished: (p) => `agent ${esc(p.state)}${p.summary_html ? `:<div class="txt md">${p.summary_html}</div>` : p.summary ? `: <span class="txt">${esc(p.summary)}</span>` : ""}`,
   claimed: (p) => `session <span class="session">${esc(p.session_id)}</span> took this card`,
   attached: (p) => `attached ${(p.files || []).map(esc).join(", ")}`,
   linked: (p) => `linked <a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.label)}</a>`,
-  updated: (p) => `updated ${Object.entries(p).map(([k, v]) => k === "status" ? `status: <span class="txt">${esc(v)}</span>` : esc(k)).join(", ")}`,
+  updated: (p) => `updated ${Object.entries(p).map(([k, v]) => k === "status_html" ? "" : k === "status" ? (p.status_html ? `status:<div class="txt md">${p.status_html}</div>` : `status: <span class="txt">${esc(v)}</span>`) : esc(k)).filter(Boolean).join(", ")}`,
 };
 
 function renderDetail() {
