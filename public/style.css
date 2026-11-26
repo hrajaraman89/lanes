@@ -161,3 +161,34 @@ section.block > h3 { font-size: 12px; text-transform: uppercase; letter-spacing:
 
 .token-gate { max-width: 360px; margin: 60px auto; padding: 0 16px; }
 .token-gate input { width: 100%; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: 16px; margin: 8px 0; }
+
+/* ---------- + Add / capture ---------- */
+.top .conn { margin-left: 0; }
+.addbtn { flex: none; min-height: 34px; padding: 4px 12px; }
+.capture { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; border-radius: var(--radius); }
+.capture.drop { outline: 2px dashed var(--accent); outline-offset: 6px; }
+.capture select, .capture input:not([type=file]) { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: 16px; }
+.capture textarea { min-height: 120px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); font-size: 16px; resize: vertical; }
+.capture-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.capture-actions .spacer { flex: 1; }
+.capture-actions label.btn { cursor: pointer; }
+.hint { color: var(--muted); font-size: 13px; }
+.thumbs { display: flex; flex-wrap: wrap; gap: 8px; }
+.thumbs:empty { display: none; }
+.thumb { position: relative; width: 84px; height: 84px; border-radius: 8px; overflow: hidden; background: var(--chip); border: 1px solid var(--line); font-size: 11px; display: grid; place-items: center; text-align: center; word-break: break-all; }
+.thumb img { width: 100%; height: 100%; object-fit: cover; }
+.thumb button { position: absolute; top: 3px; right: 3px; width: 24px; height: 24px; border-radius: 50%; border: 0; background: rgb(0 0 0 / .6); color: #fff; font-size: 16px; line-height: 1; cursor: pointer; }
+
+/* ---------- attachments in detail ---------- */
+.atts { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; }
+.atts a { display: block; border-radius: 8px; overflow: hidden; border: 1px solid var(--line); background: var(--panel); }
+.atts img { display: block; width: 100%; max-height: 360px; object-fit: contain; background: var(--chip); }
+.atts .file { padding: 12px; text-decoration: none; color: var(--ink); word-break: break-all; }
+@media (max-width: 600px) { .atts { grid-template-columns: 1fr; } }
+
+/* ---------- project links ---------- */
+.projlinks { padding: 0 16px 6px; font-size: 14px; }
+.projlinks summary { color: var(--muted); cursor: pointer; padding: 2px 0; }
+.projlinks .pl { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 0; }
+.projlinks .pl a { background: var(--panel); border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px; text-decoration: none; color: var(--ink); }
+@media (min-width: 900px) { .projlinks { padding: 10px 16px 0; } }

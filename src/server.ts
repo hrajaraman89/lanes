@@ -29,7 +29,7 @@ function withCard(e: store.Event) {
   const c = e.card_id ? store.getCard(e.card_id) : null;
   return {
     ...e,
-    card: c && { id: c.id, title: c.title, lane: c.lane, project: c.project, session_id: c.session_id, status: c.status, open_questions: c.open_questions },
+    card: c && { id: c.id, key: c.key, title: c.title, lane: c.lane, project: c.project, project_key: c.project_key, branch: c.branch, session_id: c.session_id, status: c.status, open_questions: c.open_questions },
   };
 }
 
@@ -134,6 +134,45 @@ async function api(req: Request, url: URL): Promise<Response> {
     });
   }
 
+  // Quick capture. multipart/form-data: text, project?, source? (ui|email|cli), from?, and any number of file fields.
+  // Also accepts JSON {text, project, source, from} for text-only feeders.
+  if (p === "/api/backlog" && m === "POST") {
+    const ct = req.headers.get("content-type") ?? "";
+    if (ct.includes("multipart/form-data") || ct.includes("application/x-www-form-urlencoded")) {
+      const form = await req.formData();
+      const files = [...form.values()].filter((v): v is File => typeof v !== "string");
+      const s = (k: string) => (typeof form.get(k) === "string" ? (form.get(k) as string) : undefined);
+      return json(await store.addBacklog({ text: s("text") ?? "", project: s("project"), source: s("source"), from: s("from"), files }), 201);
+    }
+    const b = await body(req);
+    return json(await store.addBacklog({ text: b.text ?? "", project: b.project, source: b.source, from: b.from }), 201);
+  }
+
+  if ((r = p.match(/^\/api\/cards\/(\d+)\/attachments$/)) && m === "POST") {
+    const form = await req.formData().catch(() => { throw new store.HttpError(400, "expected multipart/form-data"); });
+    const files = [...form.values()].filter((v): v is File => typeof v !== "string");
+    if (!files.length) throw new store.HttpError(400, "no files");
+    return json(await store.addAttachments(Number(r[1]), files, actor), 201);
+  }
+
+  if ((r = p.match(/^\/api\/attachments\/(\d+)$/)) && m === "GET") {
+    const a = store.getAttachment(Number(r[1]));
+    if (!a) throw new store.HttpError(404, "attachment not found");
+    const f = Bun.file(a.local_path);
+    if (!(await f.exists())) throw new store.HttpError(410, "attachment file missing on disk");
+    return new Response(f, {
+      headers: {
+        "content-type": a.mime,
+        "content-disposition": `inline; filename="${a.filename}"`,
+        "cache-control": "private, max-age=31536000, immutable",
+        "x-content-type-options": "nosniff",
+        "content-security-policy": "sandbox", // never run anything a file might contain
+      },
+    });
+  }
+
+  if (p === "/api/import" && m === "POST") return json(store.importData(await body(req)));
+
   if (p === "/api/render" && m === "POST") return json({ html: renderMarkdown((await body(req)).markdown ?? "") });
 
   throw new store.HttpError(404, `no route ${m} ${p}`);
@@ -143,6 +182,7 @@ const server = Bun.serve({
   port: PORT,
   hostname: HOST,
   idleTimeout: 0, // SSE and long-polls stay open
+  maxRequestBodySize: 64 * 1024 * 1024, // a handful of phone photos
   async fetch(req) {
     const url = new URL(req.url);
     if (url.pathname.startsWith("/api/")) {

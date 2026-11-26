@@ -58,10 +58,10 @@ function ago(iso) {
   return new Date(iso).toLocaleDateString();
 }
 
-// ---------- routing: #/<project>[/<cardId>] ----------
+// ---------- routing: #/<project>[/<cardId>|/add] ----------
 function parseHash() {
-  const [, p, c] = location.hash.match(/^#\/([^/]*)\/?(\d+)?/) || [];
-  return { project: p ? decodeURIComponent(p) : null, cardId: c ? Number(c) : null };
+  const [, p, c] = location.hash.match(/^#\/([^/]*)\/?(\d+|add)?/) || [];
+  return { project: p ? decodeURIComponent(p) : null, cardId: c && c !== "add" ? Number(c) : null, add: c === "add" };
 }
 function go(project, cardId) {
   const h = `#/${encodeURIComponent(project ?? "")}${cardId ? "/" + cardId : ""}`;
@@ -70,24 +70,27 @@ function go(project, cardId) {
 }
 
 async function route() {
-  const { project, cardId } = parseHash();
+  const { project, cardId, add } = parseHash();
   if (!state.projects.length) state.projects = await api("GET", "/api/projects");
-  const p = state.projects.find((x) => x.name === project) || state.projects.find((x) => x.name === store.get("lanes-project")) || state.projects[0];
-  if (p && p.name !== project) return go(p.name, cardId);
-  const changed = state.project?.name !== p?.name;
+  const p = state.projects.find((x) => x.key === project) || state.projects.find((x) => x.key === store.get("lanes-project")) || state.projects[0];
+  if (p && p.key !== project) return go(p.key, add ? "add" : cardId);
+  const changed = state.project?.key !== p?.key;
   state.project = p || null;
-  if (p) store.set("lanes-project", p.name);
+  if (p) store.set("lanes-project", p.key);
   renderProjectPicker();
+  renderProjectLinks();
   if (changed || !state.cards.length) await loadBoard();
   state.cardId = cardId;
-  if (cardId) await loadCard(); else closeSheet();
+  if (add) openCapture();
+  else if (cardId) await loadCard();
+  else closeSheet();
 }
 
 // ---------- board ----------
 async function loadBoard() {
   if (!state.project) { renderBoard(); return; }
-  state.cards = await api("GET", `/api/cards?project=${encodeURIComponent(state.project.name)}`);
-  const saved = store.get(`lanes-lane:${state.project.name}`);
+  state.cards = await api("GET", `/api/cards?project=${encodeURIComponent(state.project.key)}`);
+  const saved = store.get(`lanes-lane:${state.project.key}`);
   if (!state.lane || !state.project.lanes.includes(state.lane)) {
     state.lane = state.project.lanes.includes(saved) ? saved : firstBusyLane();
   }
@@ -100,22 +103,33 @@ function firstBusyLane() {
 
 function renderProjectPicker() {
   const sel = $("#project");
-  sel.innerHTML = state.projects.map((p) => `<option ${p.name === state.project?.name ? "selected" : ""}>${esc(p.name)}</option>`).join("");
+  sel.innerHTML = state.projects.map((p) => `<option value="${esc(p.key)}" ${p.key === state.project?.key ? "selected" : ""}>${esc(p.name)}</option>`).join("");
   sel.hidden = !state.projects.length;
+}
+
+function renderProjectLinks() {
+  const el = $("#projlinks");
+  const links = state.project?.meta?.links || [];
+  const sessions = Object.entries(state.project?.meta?.sessions || {});
+  el.hidden = !links.length && !sessions.length;
+  el.innerHTML = `<details><summary>Project links${links.length ? ` (${links.length})` : ""}</summary><div class="pl">
+    ${links.map((l) => `<a href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label)}</a>`).join("")}
+    ${sessions.map(([role, id]) => `<a href="${/^local_/.test(id) ? `claude://code/continue?session=${encodeURIComponent(id)}` : "#"}" title="${esc(id)}">${esc(role)} session</a>`).join("")}
+  </div></details>`;
 }
 
 function setLane(lane, scroll = true) {
   state.lane = lane;
-  store.set(`lanes-lane:${state.project.name}`, lane);
+  store.set(`lanes-lane:${state.project.key}`, lane);
   renderBoard();
   if (scroll) $(`#lanepicker button[data-lane="${CSS.escape(lane)}"]`)?.scrollIntoView({ inline: "center", block: "nearest", behavior: "smooth" });
 }
 
 function cardHTML(c) {
-  return `<a class="card" href="#/${encodeURIComponent(state.project.name)}/${c.id}" draggable="true" data-id="${c.id}">
+  return `<a class="card" href="#/${encodeURIComponent(state.project.key)}/${c.id}" draggable="true" data-id="${c.id}">
     <div class="t"><span>${esc(c.title)}</span>${c.open_questions ? `<span class="badge">${c.open_questions} question${c.open_questions > 1 ? "s" : ""}</span>` : ""}</div>
     ${c.status ? `<div class="status">${esc(c.status)}</div>` : ""}
-    <div class="meta"><span class="chip">${esc(c.lane)}</span><span>#${c.id}</span><span>${ago(c.updated_at)}</span></div>
+    <div class="meta"><span class="chip">${esc(c.lane)}</span><span>#${c.id}</span>${c.attachment_count ? `<span class="chip">${c.attachment_count} file${c.attachment_count > 1 ? "s" : ""}</span>` : ""}${c.source && c.source !== "import" ? `<span>via ${esc(c.source)}</span>` : ""}<span>${ago(c.updated_at)}</span></div>
   </a>`;
 }
 
@@ -203,7 +217,7 @@ $("#project").addEventListener("change", (e) => { state.lane = null; go(e.target
 async function loadCard() {
   try {
     state.card = await api("GET", `/api/cards/${state.cardId}?html`);
-  } catch { state.card = null; return go(state.project?.name); }
+  } catch { state.card = null; return go(state.project?.key); }
   renderDetail();
   openSheet();
 }
@@ -226,6 +240,8 @@ const KIND_TEXT = {
   answered: (p) => `answered “${esc(p.question)}”: <span class="txt">${esc(p.answer)}</span>`,
   asked: (p) => `asked: <span class="txt">${esc(p.text)}</span>`,
   commented: (p) => `<span class="txt">${esc(p.text)}</span>`,
+  backlog_added: (p) => `added to Backlog${p.source ? ` via ${esc(p.source)}` : ""}${p.attachments?.length ? ` with ${p.attachments.length} file${p.attachments.length > 1 ? "s" : ""}` : ""}`,
+  attached: (p) => `attached ${(p.files || []).map(esc).join(", ")}`,
   linked: (p) => `linked <a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.label)}</a>`,
   updated: (p) => `updated ${Object.entries(p).map(([k, v]) => k === "status" ? `status: <span class="txt">${esc(v)}</span>` : esc(k)).join(", ")}`,
 };
@@ -255,7 +271,9 @@ function renderDetail() {
     <div class="d-head"><button class="back" data-close>‹ ${esc(c.project)}</button><span class="spacer"></span>
       ${next ? `<button class="btn small primary" data-move="${esc(next)}">Move to ${esc(next)} →</button>` : ""}</div>
     <h1 id="d-title">${esc(c.title)}</h1>
-    <div class="d-sub"><span class="chip">${esc(c.lane)}</span><span>#${c.id}</span><span>updated ${ago(c.updated_at)}</span></div>
+    <div class="d-sub"><span class="chip">${esc(c.lane)}</span><span>#${c.id}</span><span>updated ${ago(c.updated_at)}</span>
+      ${c.source && c.source !== "import" ? `<span>· via ${esc(c.source)}${c.source_from ? ` from ${esc(c.source_from)}` : ""}</span>` : ""}
+      ${c.branch ? `<span class="session">${esc(c.branch)}</span>` : ""}</div>
     ${sessionControls(c.session_id)}
     ${c.status ? `<section class="block"><h3>Status</h3><div class="status-note">${esc(c.status)}</div></section>` : ""}
     ${open.length ? `<section class="block"><h3>Open questions (${open.length})</h3>${open.map(qHTML).join("")}</section>` : ""}
@@ -265,7 +283,12 @@ function renderDetail() {
     ${c.links.length ? `<section class="block"><h3>Links</h3><div class="links">
       ${c.links.map((l) => `<a href="${esc(l.url)}" target="_blank" rel="noopener"><span>${esc(l.label)}</span><small>${esc(l.url.replace(/^https?:\/\//, ""))}</small></a>`).join("")}
     </div></section>` : ""}
-    ${c.spec ? `<section class="block"><h3>Spec</h3><div class="spec">${c.spec_html}</div></section>` : ""}
+    ${c.attachments.length ? `<section class="block"><h3>Attachments</h3><div class="atts">
+      ${c.attachments.map((a) => a.mime.startsWith("image/")
+        ? `<a href="${fileURL(a)}" target="_blank" rel="noopener"><img src="${fileURL(a)}" alt="${esc(a.filename)}" loading="lazy"></a>`
+        : `<a class="file" href="${fileURL(a)}" target="_blank" rel="noopener">${esc(a.filename)}</a>`).join("")}
+    </div></section>` : ""}
+    ${c.spec ? `<section class="block"><h3>${c.source && c.source !== "import" ? "Note" : "Spec"}</h3><div class="spec">${c.spec_html}</div></section>` : ""}
     ${answered.length ? `<section class="block"><h3>Answered</h3>${answered.map(qHTML).join("")}</section>` : ""}
     <section class="block comment"><h3>Activity</h3>
       <form data-comment><textarea name="comment" rows="1" placeholder="Comment for Claude…"></textarea><button class="btn primary" type="submit">Post</button></form>
@@ -276,12 +299,117 @@ function renderDetail() {
   if (focused) $(`#detail textarea[name="${focused}"]`)?.focus();
 }
 
+function fileURL(a) {
+  const t = store.get("lanes-token");
+  return `${a.url}${t ? `?token=${encodeURIComponent(t)}` : ""}`;
+}
+
+// ---------- quick capture (+ Add) ----------
+const capture = { files: [] };
+$("#add").addEventListener("click", (e) => { e.preventDefault(); if (state.project) go(state.project.key, "add"); else openCapture(); });
+
+function openCapture() {
+  state.card = null;
+  capture.files = [];
+  $("#detail").innerHTML = `
+    <div class="d-head"><button class="back" data-close>‹ Cancel</button><span class="spacer"></span></div>
+    <h1 id="d-title">Add to Backlog</h1>
+    <form id="capture" class="capture">
+      <select name="project" aria-label="Project">${state.projects.map((p) => `<option value="${esc(p.key)}" ${p.key === state.project?.key ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select>
+      <textarea name="text" rows="5" placeholder="What's the idea, bug or ask? First line becomes the title." autofocus></textarea>
+      <div class="thumbs" id="thumbs"></div>
+      <div class="capture-actions">
+        <label class="btn"><input type="file" name="pick" accept="image/*" multiple hidden>Add photos</label>
+        <span class="hint">or paste / drop images</span>
+        <span class="spacer"></span>
+        <button class="btn primary" type="submit">Add</button>
+      </div>
+    </form>`;
+  if (!state.projects.length) $("#capture select").outerHTML = `<input name="project" placeholder="Project (e.g. ffft)" required>`;
+  openSheet();
+  setTimeout(() => $("#capture textarea")?.focus(), 50);
+}
+
+function addCaptureFiles(list) {
+  for (const f of list) if (f && f.size) capture.files.push(f);
+  renderThumbs();
+}
+function renderThumbs() {
+  const el = $("#thumbs");
+  if (!el) return;
+  el.innerHTML = "";
+  capture.files.forEach((f, i) => {
+    const d = document.createElement("div");
+    d.className = "thumb";
+    if (f.type.startsWith("image/")) {
+      const img = document.createElement("img");
+      img.src = URL.createObjectURL(f);
+      img.onload = () => URL.revokeObjectURL(img.src);
+      d.append(img);
+    } else d.textContent = f.name;
+    const x = document.createElement("button");
+    x.type = "button"; x.textContent = "×"; x.setAttribute("aria-label", `Remove ${f.name}`);
+    x.onclick = () => { capture.files.splice(i, 1); renderThumbs(); };
+    d.append(x);
+    el.append(d);
+  });
+}
+
+$("#sheet").addEventListener("change", (e) => {
+  if (e.target.name === "pick") { addCaptureFiles(e.target.files); e.target.value = ""; }
+});
+document.addEventListener("paste", (e) => {
+  if (!$("#capture")) return;
+  const files = [...(e.clipboardData?.files || [])];
+  if (files.length) { e.preventDefault(); addCaptureFiles(files); }
+});
+$("#sheet").addEventListener("dragover", (e) => { if ($("#capture")) { e.preventDefault(); $("#capture").classList.add("drop"); } });
+$("#sheet").addEventListener("dragleave", (e) => { if (e.target.id === "capture") $("#capture").classList.remove("drop"); });
+$("#sheet").addEventListener("drop", (e) => {
+  if (!$("#capture")) return;
+  e.preventDefault();
+  $("#capture").classList.remove("drop");
+  addCaptureFiles(e.dataTransfer.files);
+});
+
+async function submitCapture(f) {
+  const text = f.text.value.trim();
+  if (!text && !capture.files.length) return toast("Write something or add a photo");
+  const fd = new FormData();
+  fd.set("text", text);
+  fd.set("project", f.project.value);
+  fd.set("source", "ui");
+  for (const file of capture.files) fd.append("files", file, file.name || "photo.jpg");
+  const headers = {};
+  const token = store.get("lanes-token");
+  if (token) headers.authorization = `Bearer ${token}`;
+  const btn = f.querySelector("button[type=submit]");
+  btn.disabled = true; btn.textContent = "Adding…";
+  try {
+    const res = await fetch("/api/backlog", { method: "POST", headers, body: fd });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(out.error || `HTTP ${res.status}`);
+    capture.files = [];
+    state.projects = await api("GET", "/api/projects");
+    const proj = state.projects.find((p) => p.key === f.project.value) || state.projects[0];
+    state.lane = out.lane;
+    store.set(`lanes-lane:${proj.key}`, out.lane);
+    toast("Added to Backlog");
+    state.project = null; // force board reload for the target project
+    go(proj.key);
+  } catch (err) {
+    toast(err.message);
+    btn.disabled = false; btn.textContent = "Add";
+  }
+}
+
 function openSheet() {
   const s = $("#sheet");
   if (s.hidden) { s.hidden = false; document.body.style.overflow = "hidden"; $(".sheet-panel").scrollTop = 0; }
 }
 function closeSheet() {
   $("#sheet").hidden = true;
+  $("#detail").innerHTML = "";
   document.body.style.overflow = "";
   state.card = null;
 }
@@ -302,7 +430,7 @@ async function refresh(cardId) {
 
 $("#sheet").addEventListener("click", async (e) => {
   const t = e.target;
-  if (t.closest("[data-close]")) return go(state.project?.name);
+  if (t.closest("[data-close]")) return go(state.project?.key);
   const mv = t.closest("[data-move]");
   if (mv && mv.getAttribute("aria-pressed") !== "true") return moveCard(state.card.id, mv.dataset.move);
   const ans = t.closest("[data-answer]");
@@ -322,6 +450,7 @@ $("#sheet").addEventListener("click", async (e) => {
 $("#sheet").addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target;
+  if (f.id === "capture") return submitCapture(f);
   const ta = f.querySelector("textarea");
   const text = ta.value.trim();
   if (!text) return;
@@ -338,8 +467,8 @@ $("#sheet").addEventListener("submit", async (e) => {
 
 // Cmd/Ctrl+Enter submits a textarea
 $("#sheet").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && e.target.tagName === "TEXTAREA") { e.preventDefault(); e.target.form.requestSubmit(); }
-  if (e.key === "Escape") go(state.project?.name);
+  if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && e.target.tagName === "TEXTAREA") { e.preventDefault(); e.target.form.requestSubmit(); return; }
+  if (e.key === "Escape") go(state.project?.key);
 });
 
 // ---------- live updates ----------

@@ -1,13 +1,15 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 
-export const DEFAULT_LANES = ["Inbox", "Spec", "Design", "Decisions", "Building", "Evidence", "Approved", "Shipped"];
+export const DEFAULT_LANES = ["Backlog", "Spec", "Design", "Decisions", "Building", "Evidence", "Approved", "Shipped"];
 
 export type Actor = "human" | "claude";
 
 const path = process.env.LANES_DB ?? join(import.meta.dir, "..", "data", "lanes.db");
-mkdirSync(dirname(path), { recursive: true });
+export const DATA_DIR = dirname(path);
+export const ATTACH_DIR = join(DATA_DIR, "attachments");
+mkdirSync(ATTACH_DIR, { recursive: true });
 export const db = new Database(path, { create: true });
 db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 3000;");
 
@@ -57,52 +59,89 @@ CREATE TABLE IF NOT EXISTS events (
   payload TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
+CREATE TABLE IF NOT EXISTS attachments (
+  id INTEGER PRIMARY KEY,
+  card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+  filename TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  path TEXT NOT NULL,             -- relative to the data dir
+  size INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
 CREATE INDEX IF NOT EXISTS idx_cards_project ON cards(project_id, lane);
 CREATE INDEX IF NOT EXISTS idx_events_card ON events(card_id);
 CREATE INDEX IF NOT EXISTS idx_events_actor ON events(actor, id);
+CREATE INDEX IF NOT EXISTS idx_attachments_card ON attachments(card_id);
+`);
+
+// Additive migrations for databases created by earlier versions.
+function addColumn(table: string, col: string, def: string) {
+  const cols = db.query(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  if (!cols.some((c) => c.name === col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
+}
+addColumn("projects", "key", "TEXT");                 // short id used by the command/imports, e.g. "ffft"
+addColumn("projects", "meta", "TEXT NOT NULL DEFAULT '{}'"); // {links:[{label,url}], sessions:{role: id}}
+addColumn("cards", "key", "TEXT");                    // stable import key, unique per project
+addColumn("cards", "branch", "TEXT");
+addColumn("cards", "source", "TEXT");                 // ui | email | cli | import
+addColumn("cards", "source_from", "TEXT");
+db.exec(`
+UPDATE projects SET key = name WHERE key IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_key ON projects(key);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cards_key ON cards(project_id, key) WHERE key IS NOT NULL;
 `);
 
 const now = () => new Date().toISOString();
 
 // ---------- projects ----------
-export type Project = { id: number; name: string; repo_path: string | null; lanes: string[]; created_at: string };
-const rowToProject = (r: any): Project => ({ ...r, lanes: JSON.parse(r.lanes) });
+export type Project = {
+  id: number; key: string; name: string; repo_path: string | null; lanes: string[];
+  meta: { links?: { label: string; url: string }[]; sessions?: Record<string, string> }; created_at: string;
+};
+const rowToProject = (r: any): Project => ({ ...r, lanes: JSON.parse(r.lanes), meta: JSON.parse(r.meta || "{}") });
 
 export function listProjects(): Project[] {
   return db.query("SELECT * FROM projects ORDER BY name").all().map(rowToProject);
 }
+/** Find by numeric id, key, or name (case-insensitive). */
 export function getProject(ref: string | number): Project | null {
   const r =
     typeof ref === "number" || /^\d+$/.test(String(ref))
       ? db.query("SELECT * FROM projects WHERE id = ?").get(Number(ref))
-      : db.query("SELECT * FROM projects WHERE name = ? COLLATE NOCASE").get(String(ref));
+      : db.query("SELECT * FROM projects WHERE key = ?1 COLLATE NOCASE OR name = ?1 COLLATE NOCASE ORDER BY key = ?1 DESC LIMIT 1").get(String(ref));
   return r ? rowToProject(r) : null;
 }
-export function upsertProject(name: string, repo_path?: string | null, lanes?: string[]): Project {
-  const existing = getProject(name);
+export function upsertProject(
+  ref: string, repo_path?: string | null, lanes?: string[], extra: { name?: string; meta?: Project["meta"] } = {},
+): Project {
+  const existing = getProject(ref);
   if (existing) {
-    db.query("UPDATE projects SET repo_path = COALESCE(?, repo_path), lanes = COALESCE(?, lanes) WHERE id = ?").run(
+    db.query("UPDATE projects SET repo_path = COALESCE(?, repo_path), lanes = COALESCE(?, lanes), name = COALESCE(?, name), meta = COALESCE(?, meta) WHERE id = ?").run(
       repo_path ?? null,
       lanes ? JSON.stringify(lanes) : null,
+      extra.name ?? null,
+      extra.meta ? JSON.stringify(extra.meta) : null,
       existing.id,
     );
     return getProject(existing.id)!;
   }
   const r = db
-    .query("INSERT INTO projects (name, repo_path, lanes) VALUES (?, ?, ?) RETURNING *")
-    .get(name, repo_path ?? null, JSON.stringify(lanes ?? DEFAULT_LANES));
+    .query("INSERT INTO projects (key, name, repo_path, lanes, meta) VALUES (?, ?, ?, ?, ?) RETURNING *")
+    .get(ref, extra.name ?? ref, repo_path ?? null, JSON.stringify(lanes ?? DEFAULT_LANES), JSON.stringify(extra.meta ?? {}));
   return rowToProject(r);
 }
 
 // ---------- cards ----------
 export type Card = {
-  id: number; project_id: number; project: string; title: string; spec: string; lane: string;
-  session_id: string | null; status: string; position: number; created_at: string; updated_at: string;
-  open_questions: number;
+  id: number; project_id: number; project: string; project_key: string; key: string | null; title: string; spec: string;
+  lane: string; session_id: string | null; status: string; branch: string | null; source: string | null;
+  source_from: string | null; position: number; created_at: string; updated_at: string;
+  open_questions: number; attachment_count: number;
 };
 const CARD_SELECT = `
-  SELECT c.*, p.name AS project,
-    (SELECT COUNT(*) FROM questions q WHERE q.card_id = c.id AND q.answer IS NULL) AS open_questions
+  SELECT c.*, p.name AS project, p.key AS project_key,
+    (SELECT COUNT(*) FROM questions q WHERE q.card_id = c.id AND q.answer IS NULL) AS open_questions,
+    (SELECT COUNT(*) FROM attachments a WHERE a.card_id = c.id) AS attachment_count
   FROM cards c JOIN projects p ON p.id = c.project_id`;
 
 export function listCards(f: { project?: string; lane?: string } = {}): Card[] {
@@ -115,7 +154,7 @@ export function listCards(f: { project?: string; lane?: string } = {}): Card[] {
     args.push(p.id);
   }
   if (f.lane) { where.push("c.lane = ? COLLATE NOCASE"); args.push(f.lane); }
-  const sql = `${CARD_SELECT} ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY c.position, c.updated_at DESC`;
+  const sql = `${CARD_SELECT} ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY c.position DESC, c.updated_at DESC`;
   return db.query(sql).all(...args) as Card[];
 }
 export function getCard(id: number): Card | null {
@@ -133,8 +172,9 @@ export function getCardFull(id: number) {
     .query("SELECT * FROM events WHERE card_id = ? ORDER BY id DESC LIMIT 200")
     .all(id)
     .map(rowToEvent);
+  const attachments = listAttachments(id);
   const project = getProject(card.project_id)!;
-  return { ...card, lanes: project.lanes, repo_path: project.repo_path, links, questions, events };
+  return { ...card, lanes: project.lanes, repo_path: project.repo_path, links, questions, attachments, events };
 }
 
 function resolveLane(p: Project, lane: string): string {
@@ -147,28 +187,33 @@ export class HttpError extends Error {
   constructor(public status: number, message: string) { super(message); }
 }
 
-export function createCard(
-  input: { project: string; title: string; lane?: string; spec?: string; session_id?: string; status?: string },
-  actor: Actor,
-) {
+type NewCard = {
+  project: string; title: string; lane?: string; spec?: string; session_id?: string; status?: string;
+  key?: string; branch?: string; source?: string; source_from?: string;
+};
+
+export function createCard(input: NewCard, actor: Actor, eventKind: string | null = "created") {
   if (!input.project || !input.title) throw new HttpError(400, "project and title are required");
   const p = getProject(input.project) ?? upsertProject(input.project);
   const lane = resolveLane(p, input.lane ?? p.lanes[0]);
   return db.transaction(() => {
     const r: any = db
       .query(
-        `INSERT INTO cards (project_id, title, spec, lane, session_id, status, position)
-         VALUES (?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(position), 0) + 1 FROM cards)) RETURNING id`,
+        `INSERT INTO cards (project_id, title, spec, lane, session_id, status, key, branch, source, source_from, position)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(position), 0) + 1 FROM cards)) RETURNING id`,
       )
-      .get(p.id, input.title, input.spec ?? "", lane, input.session_id ?? null, input.status ?? "");
-    addEvent(r.id, "created", actor, { title: input.title, lane });
+      .get(
+        p.id, input.title, input.spec ?? "", lane, input.session_id ?? null, input.status ?? "",
+        input.key ?? null, input.branch ?? null, input.source ?? null, input.source_from ?? null,
+      );
+    if (eventKind) addEvent(r.id, eventKind, actor, { title: input.title, lane, ...(input.source ? { source: input.source } : {}), ...(input.source_from ? { from: input.source_from } : {}) });
     return getCard(r.id)!;
   })();
 }
 
 export function updateCard(
   id: number,
-  patch: { lane?: string; status?: string; session_id?: string; spec?: string; title?: string; position?: number },
+  patch: { lane?: string; status?: string; session_id?: string; spec?: string; title?: string; branch?: string; position?: number },
   actor: Actor,
 ) {
   const card = getCard(id);
@@ -183,7 +228,7 @@ export function updateCard(
         addEvent(id, "lane_moved", actor, { from: card.lane, to: lane, title: card.title });
       }
     }
-    for (const k of ["status", "session_id", "spec", "title", "position"] as const) {
+    for (const k of ["status", "session_id", "spec", "title", "branch", "position"] as const) {
       if (patch[k] !== undefined && patch[k] !== (card as any)[k]) {
         db.query(`UPDATE cards SET ${k} = ? WHERE id = ?`).run(patch[k] as any, id);
         changed[k] = k === "spec" ? `${String(patch[k]).length} chars` : patch[k];
@@ -241,6 +286,114 @@ export function comment(cardId: number, text: string, actor: Actor) {
   return e;
 }
 
+// ---------- attachments ----------
+export type Attachment = { id: number; card_id: number; filename: string; mime: string; path: string; size: number; created_at: string; url: string; local_path: string };
+const rowToAttachment = (r: any): Attachment => ({ ...r, url: `/api/attachments/${r.id}`, local_path: join(DATA_DIR, r.path) });
+
+export function listAttachments(cardId: number): Attachment[] {
+  return db.query("SELECT * FROM attachments WHERE card_id = ? ORDER BY id").all(cardId).map(rowToAttachment);
+}
+export function getAttachment(id: number): Attachment | null {
+  const r = db.query("SELECT * FROM attachments WHERE id = ?").get(id);
+  return r ? rowToAttachment(r) : null;
+}
+
+const MIME_EXT: Record<string, string> = { "image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp", "image/heic": "heic", "application/pdf": "pdf", "text/plain": "txt" };
+
+/** Writes files to data/attachments/<card>/ and records them. Emits one event unless quiet. */
+export async function addAttachments(cardId: number, files: File[], actor: Actor, quiet = false): Promise<Attachment[]> {
+  if (!getCard(cardId)) throw new HttpError(404, `card ${cardId} not found`);
+  const dir = join(ATTACH_DIR, String(cardId));
+  mkdirSync(dir, { recursive: true });
+  const out: Attachment[] = [];
+  for (const f of files) {
+    if (!f || typeof f === "string" || !f.size) continue;
+    const mime = f.type || "application/octet-stream";
+    let name = basename(f.name || "file").replace(/[^\w.\-]+/g, "_").slice(-80) || "file";
+    if (!extname(name) && MIME_EXT[mime]) name += "." + MIME_EXT[mime];
+    const r: any = db
+      .query("INSERT INTO attachments (card_id, filename, mime, path, size) VALUES (?, ?, ?, '', ?) RETURNING id")
+      .get(cardId, name, mime, f.size);
+    const rel = join("attachments", String(cardId), `${r.id}-${name}`);
+    await Bun.write(join(DATA_DIR, rel), f);
+    db.query("UPDATE attachments SET path = ? WHERE id = ?").run(rel, r.id);
+    out.push(getAttachment(r.id)!);
+  }
+  if (out.length && !quiet) {
+    addEvent(cardId, "attached", actor, { files: out.map((a) => a.filename) });
+    touch(cardId);
+  }
+  return out;
+}
+
+// ---------- backlog capture ----------
+/** Quick capture: text (+ files) becomes a card in the project's Backlog lane and emits a human `backlog_added` event. */
+export async function addBacklog(input: { text: string; project?: string; source?: string; from?: string; files?: File[] }) {
+  const text = (input.text ?? "").replace(/\r\n?/g, "\n").trim();
+  const files = (input.files ?? []).filter((f) => f && typeof f !== "string" && f.size);
+  if (!text && !files.length) throw new HttpError(400, "text or a file is required");
+  const ref = input.project || process.env.LANES_DEFAULT_PROJECT;
+  const p = ref ? getProject(ref) ?? upsertProject(ref) : listProjects().sort((a, b) => a.id - b.id)[0] ?? upsertProject("inbox");
+  const lane = p.lanes.find((l) => l.toLowerCase() === "backlog") ?? p.lanes[0];
+  const firstLine = text.split("\n").find((l) => l.trim())?.trim() ?? "";
+  const title = firstLine ? (firstLine.length > 90 ? firstLine.slice(0, 87) + "…" : firstLine) : `Image${files.length > 1 ? "s" : ""} ${new Date().toLocaleString()}`;
+  const source = ["ui", "email", "cli"].includes(input.source ?? "") ? input.source : input.source ? String(input.source).slice(0, 20) : "api";
+  // Create quietly, attach, then emit a single backlog_added event so a waiter sees the files too.
+  const card = createCard({ project: p.key, title, lane, spec: text, source, source_from: input.from?.slice(0, 200) }, "human", null);
+  const atts = await addAttachments(card.id, files, "human", true);
+  addEvent(card.id, "backlog_added", "human", {
+    title, text, source, from: input.from ?? null,
+    attachments: atts.map((a) => ({ id: a.id, filename: a.filename, mime: a.mime, url: a.url, local_path: a.local_path })),
+  });
+  return getCardFull(card.id)!;
+}
+
+// ---------- import ----------
+type ImportFile = {
+  projects?: { id: string; name?: string; repoPath?: string; lanes?: string[]; links?: { label: string; url: string }[]; sessions?: Record<string, string> }[];
+  cards?: {
+    key: string; project: string; lane?: string; title: string; status?: string; spec?: string; branch?: string;
+    session?: string; links?: { label: string; url: string }[]; question?: { text: string; choices?: string[] };
+  }[];
+};
+
+/** Idempotent on project id and card key: re-running updates in place, never duplicates. Recorded as actor=claude. */
+export function importData(data: ImportFile) {
+  const summary = { projects: 0, created: 0, updated: 0, unchanged: 0, links_added: 0, questions_added: 0 };
+  db.transaction(() => {
+    for (const p of data.projects ?? []) {
+      if (!p.id) throw new HttpError(400, "every project needs an id");
+      const existing = getProject(p.id);
+      const meta = { ...(existing?.meta ?? {}), ...(p.links ? { links: p.links } : {}), ...(p.sessions ? { sessions: p.sessions } : {}) };
+      upsertProject(p.id, p.repoPath ?? null, p.lanes, { name: p.name ?? p.id, meta });
+      summary.projects++;
+    }
+    for (const c of data.cards ?? []) {
+      if (!c.key || !c.project || !c.title) throw new HttpError(400, `card needs key, project and title: ${JSON.stringify(c).slice(0, 120)}`);
+      const p = getProject(c.project) ?? upsertProject(c.project);
+      const row: any = db.query("SELECT id FROM cards WHERE project_id = ? AND key = ?").get(p.id, c.key);
+      let id: number;
+      if (!row) {
+        id = createCard({ project: p.key, title: c.title, lane: c.lane, spec: c.spec, status: c.status, key: c.key, branch: c.branch, session_id: c.session, source: "import" }, "claude").id;
+        summary.created++;
+      } else {
+        id = row.id;
+        const before = getCard(id)!;
+        const after = updateCard(id, { title: c.title, lane: c.lane, status: c.status, branch: c.branch, spec: c.spec, session_id: c.session }, "claude");
+        const same = ["title", "lane", "status", "branch", "spec", "session_id"].every((k) => (before as any)[k] === (after as any)[k]);
+        same ? summary.unchanged++ : summary.updated++;
+      }
+      const have = new Set((db.query("SELECT url FROM links WHERE card_id = ?").all(id) as any[]).map((l) => l.url));
+      for (const l of c.links ?? []) if (!have.has(l.url)) { addLink(id, l.label, l.url, "claude"); summary.links_added++; }
+      if (c.question?.text && !db.query("SELECT 1 FROM questions WHERE card_id = ? AND text = ?").get(id, c.question.text)) {
+        ask(id, c.question.text, c.question.choices ?? null, "claude");
+        summary.questions_added++;
+      }
+    }
+  })();
+  return summary;
+}
+
 function touch(cardId: number) {
   db.query("UPDATE cards SET updated_at = ? WHERE id = ?").run(now(), cardId);
 }
@@ -284,7 +437,7 @@ export function eventsSince(f: { since: number; project?: string; actor?: string
   args.push(f.limit ?? 100);
   return db
     .query(
-      `SELECT e.*, p.name AS project, c.title AS card_title FROM events e
+      `SELECT e.*, p.name AS project, p.key AS project_key, c.title AS card_title FROM events e
        LEFT JOIN projects p ON p.id = e.project_id LEFT JOIN cards c ON c.id = e.card_id
        WHERE ${where.join(" AND ")} ORDER BY e.id LIMIT ?`,
     )

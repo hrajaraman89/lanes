@@ -1,6 +1,8 @@
 #!/usr/bin/env bun
 // lanes: command-line client for the Lanes board. Everything it writes is recorded with actor=claude.
-import { readFileSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
+import { basename, resolve } from "node:path";
+import { homedir } from "node:os";
 
 const BASE = (process.env.LANES_URL ?? "http://localhost:4747").replace(/\/+$/, "");
 const TOKEN = process.env.LANES_TOKEN ?? "";
@@ -12,10 +14,17 @@ const HELP = `lanes: read and write the Lanes board (server at ${BASE})
 
   lanes card create --project P --title T [--lane L] [--spec-file f.md | --spec TEXT]
                     [--session local_x] [--status TEXT] [--json]
-  lanes card update <id> [--lane L] [--status TEXT] [--session ID] [--title T]
+  lanes card update <id> [--lane L] [--status TEXT] [--session ID] [--title T] [--branch B]
                     [--spec-file f.md | --spec TEXT] [--json]
   lanes card get <id> [--json]
   lanes list [--project P] [--lane L] [--json]
+
+  lanes backlog add "text" [--image f.png ...] [--project P] [--from WHO]
+      Quick capture into Backlog. Wakes \`lanes wait\` (kind backlog_added).
+  lanes attach <card> <file> [file ...]
+
+  lanes import <file.json>          (also: lanes --import <file.json>)
+      Projects + cards + links + questions. Idempotent on project id / card key.
 
   lanes link add <card> <label> <url>
   lanes ask <card> "question" [--choices a,b,c]
@@ -29,21 +38,30 @@ const HELP = `lanes: read and write the Lanes board (server at ${BASE})
 Env: LANES_URL (default http://localhost:4747), LANES_TOKEN (if the server sets one).`;
 
 // ---------- arg parsing ----------
+const MULTI = new Set(["image"]); // flags that take several values: --image a.png b.png --image c.png
 function parse(argv: string[]) {
   const pos: string[] = [];
   const flags: Record<string, string | true> = {};
+  const lists: Record<string, string[]> = {};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a.startsWith("--")) {
       const [k, v] = a.slice(2).split(/=(.*)/s);
+      if (MULTI.has(k)) {
+        const l = (lists[k] ||= []);
+        if (v !== undefined) l.push(v);
+        while (i + 1 < argv.length && !argv[i + 1].startsWith("--")) l.push(argv[++i]);
+        continue;
+      }
       if (v !== undefined) flags[k] = v;
       else if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) flags[k] = argv[++i];
       else flags[k] = true;
     } else pos.push(a);
   }
-  return { pos, flags };
+  return { pos, flags, lists };
 }
 const str = (v: string | true | undefined) => (typeof v === "string" ? v : undefined);
+const expand = (p: string) => (p.startsWith("~/") ? homedir() + p.slice(1) : p);
 
 function die(msg: string, code = 1): never {
   console.error(`lanes: ${msg}`);
@@ -54,8 +72,10 @@ function die(msg: string, code = 1): never {
 async function call(method: string, path: string, data?: unknown, signal?: AbortSignal): Promise<any> {
   const headers: Record<string, string> = { "x-lanes-actor": "claude" };
   if (TOKEN) headers.authorization = `Bearer ${TOKEN}`;
-  if (data !== undefined) headers["content-type"] = "application/json";
-  const res = await fetch(BASE + path, { method, headers, body: data === undefined ? undefined : JSON.stringify(data), signal });
+  const isForm = data instanceof FormData;
+  if (data !== undefined && !isForm) headers["content-type"] = "application/json";
+  const payload = data === undefined ? undefined : isForm ? (data as FormData) : JSON.stringify(data);
+  const res = await fetch(BASE + path, { method, headers, body: payload, signal });
   const text = await res.text();
   let out: any;
   try { out = JSON.parse(text); } catch { out = text; }
@@ -118,7 +138,10 @@ async function wait(flags: Record<string, string | true>) {
       if (warned) { console.error("lanes wait: reconnected"); warned = false; }
       backoff = 500;
       if (out.events.length) {
-        for (const e of out.events) console.log(JSON.stringify(e));
+        for (const e of out.events) {
+          for (const a of e.payload?.attachments ?? []) a.url = BASE + a.url;
+          console.log(JSON.stringify(e));
+        }
         process.exit(0);
       }
     } catch (e: any) {
@@ -155,7 +178,7 @@ switch (cmd) {
     } else if (sub === "list") {
       const ps = await req("GET", "/api/projects");
       if (asJson) console.log(JSON.stringify(ps, null, 2));
-      else for (const p of ps) console.log(`${p.id}  ${p.name}  ${p.repo_path ?? ""}`);
+      else for (const p of ps) console.log(`${p.id}  ${p.key}  ${p.name}  ${p.repo_path ?? ""}`);
     } else die("usage: lanes project add|list");
     break;
   }
@@ -179,6 +202,7 @@ switch (cmd) {
       if (flags.status !== undefined) patch.status = str(flags.status) ?? "";
       if (str(flags.session)) patch.session_id = flags.session;
       if (str(flags.title)) patch.title = flags.title;
+      if (str(flags.branch)) patch.branch = flags.branch;
       const spec = specFrom(flags);
       if (spec !== undefined) patch.spec = spec;
       if (!Object.keys(patch).length) die("nothing to update");
@@ -187,10 +211,14 @@ switch (cmd) {
     } else if (sub === "get") {
       const id = pos[0] ?? die("usage: lanes card get <id> [--json]");
       const c = await req("GET", `/api/cards/${id}`);
+      for (const a of c.attachments ?? []) a.url = BASE + a.url;
       if (asJson) console.log(JSON.stringify(c, null, 2));
       else {
         printCard(c);
+        if (c.branch) console.log(`     branch: ${c.branch}`);
+        if (c.source) console.log(`     source: ${c.source}${c.source_from ? ` (${c.source_from})` : ""}`);
         for (const l of c.links) console.log(`     link: ${l.label}  ${l.url}`);
+        for (const a of c.attachments ?? []) console.log(`     file: ${a.filename}  ${a.local_path}`);
         for (const q of c.questions) console.log(`     Q${q.id}: ${q.text}${q.answer ? `  -> ${q.answer}` : "  (open)"}`);
         if (c.spec) console.log(`\n${c.spec}`);
       }
@@ -233,6 +261,50 @@ switch (cmd) {
     if (!card || !words.length) die('usage: lanes log <card> "note"');
     await req("POST", `/api/cards/${card}/comments`, { text: words.join(" ") });
     console.log(`logged on #${card}`);
+    break;
+  }
+
+  case "backlog": {
+    const { pos, flags, lists } = parse(rest);
+    const text = pos.join(" ");
+    const images = lists.image ?? [];
+    if (sub !== "add" || (!text && !images.length)) die('usage: lanes backlog add "text" [--image f.png ...] [--project P] [--from WHO]');
+    const form = new FormData();
+    form.set("text", text);
+    form.set("source", str(flags.source) ?? "cli");
+    if (str(flags.project)) form.set("project", str(flags.project)!);
+    if (str(flags.from)) form.set("from", str(flags.from)!);
+    for (const f of images) {
+      if (!existsSync(f)) die(`no such file: ${f}`);
+      form.append("files", Bun.file(f), basename(f));
+    }
+    const c = await req("POST", "/api/backlog", form);
+    for (const a of c.attachments ?? []) a.url = BASE + a.url;
+    asJson ? console.log(JSON.stringify(c, null, 2)) : (printCard(c), c.attachments.forEach((a: any) => console.log(`     file: ${a.filename}  ${a.local_path}`)));
+    break;
+  }
+
+  case "attach": {
+    const [card, ...files] = [sub, ...rest];
+    if (!card || !files.length) die("usage: lanes attach <card> <file> [file ...]");
+    const form = new FormData();
+    for (const f of files) {
+      if (!existsSync(f)) die(`no such file: ${f}`);
+      form.append("files", Bun.file(f), basename(f));
+    }
+    const out = await req("POST", `/api/cards/${card}/attachments`, form);
+    for (const a of out) console.log(`attached ${a.filename} to #${card}  ${a.local_path}`);
+    break;
+  }
+
+  case "import":
+  case "--import": {
+    const file = sub ?? die("usage: lanes import <file.json>");
+    let data: any;
+    try { data = JSON.parse(readFileSync(file, "utf8")); } catch (e: any) { die(`cannot read ${file}: ${e.message}`); }
+    for (const p of data.projects ?? []) if (p.repoPath) p.repoPath = resolve(expand(p.repoPath));
+    const s = await req("POST", "/api/import", data);
+    console.log(asJson ? JSON.stringify(s) : `imported ${file}: ${s.projects} project(s); cards ${s.created} created, ${s.updated} updated, ${s.unchanged} unchanged; ${s.links_added} links, ${s.questions_added} questions added`);
     break;
   }
 
