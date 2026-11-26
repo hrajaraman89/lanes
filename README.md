@@ -198,6 +198,29 @@ curl -F text='Add dips to the library' -F source=email -F from=someone@example.c
      -F project=ffft -F files=@photo.jpg http://localhost:4747/api/backlog
 ```
 
+## Auto-agents: a headless Claude run for every new card
+
+Turn on with `lanes project auto ffft --on` (needs the project's repo path). From then on, every new card you add (from "+ Add", the phone, email or TestFlight; not cards Claude creates) gets a **headless `claude -p` run** in the project repo. These are terminal Claude Code sessions, not desktop-app sessions, because only the CLI can be started without someone pressing Send.
+
+What a run does (the brief is in `src/brief.ts`, `agentBrief`):
+
+1. **Triage** (read-only). **pointed**: a specific fix or small upgrade inside existing code. **structural**: model or persisted-state changes, contract changes, new screens or flows, redesigns, open product questions, or anything unsure. It retitles the card and logs the verdict and root cause.
+2. **Structural:** it writes a spec, asks its questions on the card with defaults, moves the card to Spec for Hari, and changes no code.
+3. **Pointed:**
+   - It waits for a free build lane (`scripts/lane_ready.sh`) and claims it with an `item/lanes-<id>-…` branch.
+   - It fixes and tests through `./build.sh` / `./run_ui_test.sh` (machine-wide build lock), rebases, and pushes to `main`.
+   - It hands the lane back clean.
+   - It runs `push_to_testflight.py` only if nothing else is in flight: no other active card in Design–Approved, no other agent running, nobody on the build lock, no busy lane, and the primary checkout clean on `main`. Otherwise it moves the card to **On main** ("rides with the next TestFlight push").
+   - If it gets stuck, it commits to its branch, hands the lane back, asks on the card, sets "Blocked: …" and ends.
+
+Mechanics:
+- **Limits:** at most 2 runs at once (`LANES_AGENT_MAX`), each capped at 4 h (`LANES_AGENT_MAX_HOURS`).
+- **Restarts:** runs are detached processes, so they survive a Lanes restart. Lanes tracks them by pid and reads the outcome from the run's stream-json log (`data/agents/`).
+- **Login:** runs use the terminal `claude` login, which is separate from the desktop app's. If it has lapsed, queued cards wait and the card page says so. Fix it with `claude auth login`.
+- **Card page:** shows the run's state, final summary and live transcript, with Stop / Run again buttons. **Open in Claude** imports the run's terminal session into the desktop app (`claude://resume?session=<uuid>`).
+- **Commands:** `lanes agents` lists runs, and `lanes agent start|stop|log <card>` controls one.
+- **Orchestrator:** a queued card gets the status "Queued for the triage agent.", so an orchestrator following the ffft workflow skips triaging it.
+
 ## One Claude session per card
 
 Each card past Backlog gets its own Claude Code session, which shepherds it all the way to Shipped (spawning subagents as it likes). Lanes can't start desktop Claude sessions itself: `claude://code/new?folder=…&q=…` only opens a pre-filled screen that waits for you to press Send. So one long-running **dispatcher** session starts them.

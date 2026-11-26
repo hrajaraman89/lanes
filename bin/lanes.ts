@@ -391,6 +391,8 @@ switch (cmd) {
     const { flags } = parse(process.argv.slice(3));
     const list = await req("GET", `/api/agents${flags.all ? "?all" : ""}`);
     if (asJson) { console.log(JSON.stringify(list, null, 2)); break; }
+    const st = await req("GET", "/api/agents/status");
+    if (st.problem) console.log(`! ${st.problem}`);
     if (!list.length) console.log("(no agent runs)");
     for (const a of list) console.log(`#${a.card_id}  ${a.state.padEnd(9)} ${a.started_at ?? a.created_at}  ${a.title}${a.session_uuid ? `\n     session ${a.session_uuid}` : ""}`);
     break;

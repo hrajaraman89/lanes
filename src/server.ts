@@ -98,7 +98,7 @@ async function api(req: Request, url: URL): Promise<Response> {
     if (m === "GET") {
       const c = store.getCardFull(id);
       if (!c) throw new store.HttpError(404, `card ${id} not found`);
-      const withAgent = { ...c, agent: agents.latestForCard(id) };
+      const withAgent = { ...c, agent: agents.latestForCard(id), agent_problem: agents.runnerStatus().problem };
       return json(url.searchParams.has("html") ? { ...withAgent, spec_html: renderMarkdown(c.spec) } : withAgent);
     }
     if (m === "PATCH") return json(store.updateCard(id, await body(req), actor));
@@ -200,6 +200,7 @@ async function api(req: Request, url: URL): Promise<Response> {
   }
 
   if (p === "/api/agents" && m === "GET") return json(agents.listAgents(url.searchParams.has("all")));
+  if (p === "/api/agents/status" && m === "GET") return json(agents.runnerStatus());
   if ((r = p.match(/^\/api\/cards\/(\d+)\/agent$/)) && m === "POST") return json(agents.enqueue(Number(r[1]), "manual", actor), 201);
   if ((r = p.match(/^\/api\/cards\/(\d+)\/agent\/stop$/)) && m === "POST") return json(agents.stop(Number(r[1])));
   if ((r = p.match(/^\/api\/cards\/(\d+)\/agent\/log$/)) && m === "GET")

@@ -82,6 +82,11 @@ CREATE INDEX IF NOT EXISTS idx_events_actor ON events(actor, id);
 CREATE INDEX IF NOT EXISTS idx_attachments_card ON attachments(card_id);
 `);
 
+CREATE_SEQ: {
+  db.exec("CREATE TABLE IF NOT EXISTS seq (name TEXT PRIMARY KEY, value INTEGER NOT NULL)");
+  db.exec("INSERT OR IGNORE INTO seq (name, value) SELECT 'cards', COALESCE(MAX(id), 0) FROM cards");
+}
+
 // Additive migrations for databases created by earlier versions.
 function addColumn(table: string, col: string, def: string) {
   const cols = db.query(`PRAGMA table_info(${table})`).all() as { name: string }[];
@@ -215,13 +220,15 @@ export function createCard(input: NewCard, actor: Actor, eventKind: string | nul
   return db.transaction(() => {
     const r: any = db
       .query(
-        `INSERT INTO cards (project_id, title, spec, lane, session_id, status, key, branch, source, source_from, position)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(position), 0) + 1 FROM cards)) RETURNING id`,
+        `INSERT INTO cards (id, project_id, title, spec, lane, session_id, status, key, branch, source, source_from, position)
+         VALUES (MAX((SELECT value FROM seq WHERE name = 'cards'), (SELECT COALESCE(MAX(id), 0) FROM cards)) + 1,
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(position), 0) + 1 FROM cards)) RETURNING id`,
       )
       .get(
         p.id, input.title, input.spec ?? "", lane, input.session_id ?? null, input.status ?? "",
         input.key ?? null, input.branch ?? null, input.source ?? null, input.source_from ?? null,
       );
+    db.query("UPDATE seq SET value = MAX(value, ?) WHERE name = 'cards'").run(r.id);
     if (eventKind) addEvent(r.id, eventKind, actor, { title: input.title, lane, ...(input.source ? { source: input.source } : {}), ...(input.source_from ? { from: input.source_from } : {}) });
     // eventKind null = the caller emits its own events (and requests a session) afterwards.
     if (eventKind && input.source !== "import") maybeRequestSession(r.id, actor, "created");

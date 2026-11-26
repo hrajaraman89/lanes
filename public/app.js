@@ -232,6 +232,7 @@ function agentSection(c) {
       <span class="spacer"></span>
       ${live ? `<button class="btn small" data-agent-stop>Stop</button>` : `<button class="btn small" data-agent-start>Run again</button>`}
       <button class="btn small" data-agent-log>${state.showLog ? "Hide transcript" : "Transcript"}</button></div>
+    ${a.state === "queued" && c.agent_problem ? `<div class="pending" style="margin-top:8px">${esc(c.agent_problem)}</div>` : ""}
     ${a.summary && !live ? `<div class="agent-summary">${esc(a.summary)}</div>` : ""}
     ${state.showLog ? `<pre class="agentlog" id="agentlog">Loading…</pre>` : ""}
   </div></section>`;

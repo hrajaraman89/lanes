@@ -149,6 +149,13 @@ function finish(a: Agent, state: string, summary: string) {
   store.db.query("UPDATE agents SET state = ?, summary = ?, ended_at = ? WHERE id = ?").run(state, summary.slice(0, 4000), new Date().toISOString(), a.id);
   if (!store.getCard(a.card_id)) return;
   store.addCardEvent(a.card_id, "agent_finished", "system", { agent_id: a.id, state, summary: summary.slice(0, 600) });
+  // An auth failure isn't the card's fault: re-queue it so it runs once the CLI is logged in again.
+  if (state === "failed" && /Failed to authenticate|not logged in|Invalid API key|OAuth/i.test(summary)) {
+    auth = { ok: false, checkedAt: Date.now(), detail: "The claude CLI isn't logged in. Run `claude auth login` in a terminal; queued cards start once it is." };
+    store.db.query("INSERT INTO agents (card_id, reason) VALUES (?, 'retry after login')").run(a.card_id);
+    store.updateCard(a.card_id, { status: "Queued for the triage agent (waiting for the claude CLI login)." }, "claude");
+    return;
+  }
   if (state !== "done") {
     const c = store.getCard(a.card_id)!;
     if (/^Queued for the triage agent|^Agent /.test(c.status) || !c.status)
@@ -163,6 +170,21 @@ export function stop(cardId: number) {
   finish(a, "stopped", "Stopped from Lanes.");
   return getAgent(a.id);
 }
+
+// ---------- CLI login check: queued runs wait while `claude` isn't logged in ----------
+let auth: { ok: boolean; checkedAt: number; detail: string } = { ok: true, checkedAt: 0, detail: "" };
+function authOk(): boolean {
+  if (Date.now() - auth.checkedAt < (auth.ok ? 10 * 60_000 : 30_000)) return auth.ok;
+  try {
+    const r = Bun.spawnSync([CLAUDE, "auth", "status"], { env: childEnv(0), timeout: 15_000 });
+    const j = JSON.parse(r.stdout.toString() || "{}");
+    auth = { ok: !!j.loggedIn, checkedAt: Date.now(), detail: j.loggedIn ? "" : "The claude CLI isn't logged in. Run `claude auth login` in a terminal; queued cards start once it is." };
+  } catch (e) {
+    auth = { ok: false, checkedAt: Date.now(), detail: `Couldn't run ${CLAUDE} (${(e as Error).message}).` };
+  }
+  return auth.ok;
+}
+export const runnerStatus = () => ({ cli: CLAUDE, logged_in: auth.ok, problem: auth.detail || null, max_running: MAX_RUNNING, max_hours: MAX_HOURS });
 
 let ticking = false;
 export function tick() {
@@ -183,7 +205,9 @@ export function tick() {
     }
     // 2. Start queued runs up to the limit.
     let running = (store.db.query("SELECT COUNT(*) AS n FROM agents WHERE state = 'running'").get() as any).n as number;
-    for (const a of store.db.query("SELECT * FROM agents WHERE state = 'queued' ORDER BY id").all() as Agent[]) {
+    const queued = store.db.query("SELECT * FROM agents WHERE state = 'queued' ORDER BY id").all() as Agent[];
+    if (queued.length && !authOk()) return;
+    for (const a of queued) {
       if (running >= MAX_RUNNING) break;
       start(a);
       running++;
