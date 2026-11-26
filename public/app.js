@@ -258,13 +258,14 @@ function yourMove(c) {
   const images = c.attachments.filter((a) => a.mime.startsWith("image/")).slice(-4);
   const latest = c.events.find((e) => e.actor !== "human" && (e.kind === "commented" || (e.kind === "updated" && e.payload.status)));
   const latestText = latest ? (latest.kind === "commented" ? latest.payload.text : latest.payload.status) : c.status;
+  const latestHTML = (latest ? (latest.kind === "commented" ? latest.payload.text_html : latest.payload.status_html) : c.status_html) || esc(latestText || "");
   const evidence = lane === "evidence";
   const back = c.lanes.find((l) => l.toLowerCase() === "building") || c.lanes[i - 1];
   return `<section class="yourmove">
     <div class="ym-head">Your move <span class="ym-why">${c.waiting.map(esc).join(" · ")}</span></div>
     ${relevant.length ? `<div class="ym-links">${relevant.map((l, k) => `<a class="btn ${k === 0 ? "primary" : ""}" href="${esc(l.url)}" target="_blank" rel="noopener">Open ${esc(l.label)} ↗</a>`).join("")}</div>` : ""}
     ${images.length ? `<div class="ym-shots">${images.map((a) => `<a href="${fileURL(a)}" target="_blank" rel="noopener"><img src="${fileURL(a)}" alt="${esc(a.filename)}" loading="lazy"></a>`).join("")}</div>` : ""}
-    ${latestText ? `<div class="ym-latest"><span class="ym-label">Latest${latest ? ` · ${ago(latest.created_at)}` : ""}</span>${esc(latestText)}</div>` : ""}
+    ${latestText ? `<div class="ym-latest"><span class="ym-label">Latest${latest ? ` · ${ago(latest.created_at)}` : ""}</span><div class="md">${latestHTML}</div></div>` : ""}
     ${c.questions.some((q) => !q.answer) ? `<div class="ym-note">Answer the open questions below.</div>` : ""}
     <div class="ym-actions">
       ${evidence && next ? `<button class="btn primary" data-move="${esc(next)}">Approve → ${esc(next)}</button>
@@ -285,7 +286,7 @@ function agentSection(c) {
       ${live ? `<button class="btn small" data-agent-stop>Stop</button>` : `<button class="btn small" data-agent-start>Run again</button>`}
       <button class="btn small" data-agent-log>${state.showLog ? "Hide transcript" : "Transcript"}</button></div>
     ${a.state === "queued" && c.agent_problem ? `<div class="pending" style="margin-top:8px">${esc(c.agent_problem)}</div>` : ""}
-    ${a.summary && !live ? `<div class="agent-summary">${esc(a.summary)}</div>` : ""}
+    ${a.summary && !live ? `<div class="agent-summary md">${a.summary_html || esc(a.summary)}</div>` : ""}
     ${state.showLog ? `<pre class="agentlog" id="agentlog">Loading…</pre>` : ""}
   </div></section>`;
 }
@@ -334,7 +335,7 @@ const KIND_TEXT = {
   lane_moved: (p) => `moved ${esc(p.from)} → <b>${esc(p.to)}</b>`,
   answered: (p) => `answered “${esc(p.question)}”: <span class="txt">${esc(p.answer)}</span>`,
   asked: (p) => `asked: <span class="txt">${esc(p.text)}</span>`,
-  commented: (p) => `<span class="txt">${esc(p.text)}</span>`,
+  commented: (p) => p.text_html ? `<div class="txt md">${p.text_html}</div>` : `<span class="txt">${esc(p.text)}</span>`,
   backlog_added: (p) => `added to Backlog${p.source ? ` via ${esc(p.source)}` : ""}${p.attachments?.length ? ` with ${p.attachments.length} file${p.attachments.length > 1 ? "s" : ""}` : ""}`,
   needs_session: (p) => `requested a Claude session for this card${p.reason === "requested" ? "" : ` (entered ${esc(p.lane)})`}`,
   agent_queued: (p) => `queued the triage agent${p.reason === "manual" ? " (run by hand)" : ""}`,

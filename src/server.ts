@@ -100,7 +100,19 @@ async function api(req: Request, url: URL): Promise<Response> {
       const c = store.getCardFull(id);
       if (!c) throw new store.HttpError(404, `card ${id} not found`);
       const withAgent = { ...c, agent: agents.latestForCard(id), agent_problem: agents.runnerStatus().problem };
-      return json(url.searchParams.has("html") ? { ...withAgent, spec_html: renderMarkdown(c.spec) } : withAgent);
+      if (!url.searchParams.has("html")) return json(withAgent);
+      // Rich text for what Claude writes: the spec, the agent's final summary, its comments and status lines.
+      const md = (t: any) => (typeof t === "string" && t ? renderMarkdown(t) : "");
+      return json({
+        ...withAgent,
+        spec_html: md(c.spec),
+        agent: withAgent.agent ? { ...withAgent.agent, summary_html: md(withAgent.agent.summary) } : null,
+        events: c.events.map((e: any) => e.actor === "human" ? e : {
+          ...e,
+          payload: { ...e.payload, ...(e.payload?.text ? { text_html: md(e.payload.text) } : {}), ...(e.payload?.status ? { status_html: md(e.payload.status) } : {}) },
+        }),
+        status_html: md(c.status),
+      });
     }
     if (m === "PATCH") return json(store.updateCard(id, await body(req), actor));
     if (m === "DELETE") {
