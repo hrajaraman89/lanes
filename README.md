@@ -36,6 +36,19 @@ Data lives in `data/` (git-ignored): `data/lanes.db` and uploaded files under `d
 
 `bun run dev` restarts on file changes.
 
+
+## Run it in the background (recommended)
+
+```bash
+scripts/service.sh install     # LaunchAgent: starts at login, restarts if it exits
+scripts/service.sh status      # running? pid?
+scripts/service.sh restart     # after pulling changes
+scripts/service.sh logs        # tail data/server.log
+scripts/service.sh uninstall
+```
+
+The service starts Lanes through an interactive login zsh, so the server and the agents it launches get the same PATH and exports as a terminal. Agent runs are detached and survive a restart.
+
 ## Phone access
 
 1. Mac and phone on the same Wi-Fi.
