@@ -148,6 +148,7 @@ Carry on under the same rules as your original brief (lanes, build lock, never t
 - **Evidence → Approved:** land and ship it: step 2b items 6 and 7 (rebase, build and test once, push to main, hand the lane back, then TestFlight only if nothing else is in flight, otherwise On main).
 - **Back into Spec or Design:** redo that stage with his comments, then continue to Decisions as in step 2a.
 - **Just a comment:** treat it as his instruction for this card and act on it.
+- **He answered your questions** (no move): apply the answers. If they settle the design and the card is in Design or Decisions, update the spec/mockup as needed, clear any "Blocked:" status, and park it in Decisions with a status saying it's ready to build (he moves it to Building). If an answer asks for a mockup change, redo the design pass first.
 - **Anything else** (for example straight to Shipped or Backlog): do nothing to the code; log what you saw and end.
 
 End with a short summary of what you did and where things stand.`;

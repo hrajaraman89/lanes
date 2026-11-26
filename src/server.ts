@@ -140,6 +140,18 @@ async function api(req: Request, url: URL): Promise<Response> {
     const b = await body(req);
     return json(store.comment(Number(r[1]), b.text ?? "", actor), 201);
   }
+  // Several answers in one go (the card's single Send). Skipped questions stay open; the agent resumes once, now.
+  if ((r = p.match(/^\/api\/cards\/(\d+)\/answers$/)) && m === "POST") {
+    const id = Number(r[1]);
+    const list = ((await body(req)).answers ?? []) as { id: number; answer: string }[];
+    const valid = list.filter((a) => String(a.answer ?? "").trim());
+    if (!valid.length) throw new store.HttpError(400, "no answers");
+    const own = new Set(store.getCardFull(id)?.questions.map((q: any) => q.id) ?? []);
+    for (const a of valid) if (!own.has(Number(a.id))) throw new store.HttpError(400, `question ${a.id} is not on card ${id}`);
+    const out = valid.map((a) => store.answer(Number(a.id), String(a.answer), actor));
+    if (actor === "human") agents.onHumanAction({ card_id: id, kind: "answered_batch", actor, payload: {} });
+    return json(out);
+  }
   if ((r = p.match(/^\/api\/questions\/(\d+)\/answer$/)) && m === "POST") {
     const b = await body(req);
     return json(store.answer(Number(r[1]), String(b.answer ?? ""), actor));

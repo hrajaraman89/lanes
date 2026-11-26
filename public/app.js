@@ -367,9 +367,13 @@ function renderDetail() {
       <div class="who">Q${q.id} · ${esc(q.asked_by)} · ${ago(q.created_at)}</div>
       ${q.answer
         ? `<div class="ans">${esc(q.answer)}</div><div class="who">answered ${ago(q.answered_at)}</div>`
-        : `${q.choices ? `<div class="choices">${q.choices.map((ch) => `<button class="btn" data-answer="${q.id}" data-value="${esc(ch)}">${esc(ch)}</button>`).join("")}</div>` : ""}
-           <form data-answer-form="${q.id}"><textarea name="answer-${q.id}" rows="1" placeholder="${q.choices ? "Or write an answer…" : "Your answer…"}"></textarea><button class="btn primary" type="submit">Send</button></form>`}
+        : `${q.choices ? `<div class="choices">${q.choices.map((ch) => `<button type="button" class="btn" data-choice="${q.id}" data-value="${esc(ch)}">${esc(ch)}</button>`).join("")}</div>` : ""}
+           <textarea name="answer-${q.id}" data-qid="${q.id}" rows="2" placeholder="${q.choices ? "Pick one, or write an answer…" : "Your answer…"}"></textarea>`}
     </div>`;
+  // All open questions share one form and one Send; skipped ones stay open.
+  const openHTML = open.length ? `<form class="answers" data-answers-form>${open.map(qHTML).join("")}
+      <div class="answers-send"><span class="who">${open.length > 1 ? "Answer any of them; blanks stay open." : ""}</span>
+      <button class="btn primary" type="submit">Send ${open.length > 1 ? "answers" : "answer"}</button></div></form>` : "";
 
   $("#detail").innerHTML = `
     <div class="d-head"><button class="back" data-close>‹ ${esc(c.project)}</button><span class="spacer"></span>
@@ -382,7 +386,7 @@ function renderDetail() {
     ${yourMove(c)}
     ${agentSection(c)}
     ${c.status ? `<section class="block"><h3>Status</h3><div class="status-note">${esc(c.status)}</div></section>` : ""}
-    ${open.length ? `<section class="block"><h3>Open questions (${open.length})</h3>${open.map(qHTML).join("")}</section>` : ""}
+    ${open.length ? `<section class="block"><h3>Open questions (${open.length})</h3>${openHTML}</section>` : ""}
     ${c.links.length ? `<section class="block"><h3>Links</h3><div class="links">
       ${[...c.links].reverse().map((l) => `<a href="${esc(l.url)}" target="_blank" rel="noopener"><span>${esc(l.label)}</span><small>${esc(l.url.replace(/^https?:\/\//, ""))}</small></a>`).join("")}
     </div></section>` : ""}
@@ -549,12 +553,15 @@ $("#sheet").addEventListener("click", async (e) => {
   if (t.closest("[data-close]")) return go(state.project?.key);
   const mv = t.closest("[data-move]");
   if (mv && mv.getAttribute("aria-pressed") !== "true") return moveCard(state.card.id, mv.dataset.move);
-  const ans = t.closest("[data-answer]");
-  if (ans) {
-    ans.disabled = true;
-    await api("POST", `/api/questions/${ans.dataset.answer}/answer`, { answer: ans.dataset.value }).finally(() => (ans.disabled = false));
-    toast("Answered");
-    return refresh(state.card.id);
+  const ch = t.closest("[data-choice]");
+  if (ch) {
+    // A choice fills that question's answer box (editable); Send submits everything.
+    const box = $(`#detail textarea[data-qid="${ch.dataset.choice}"]`);
+    const on = ch.getAttribute("aria-pressed") !== "true";
+    ch.parentElement.querySelectorAll("[data-choice]").forEach((b) => b.setAttribute("aria-pressed", "false"));
+    ch.setAttribute("aria-pressed", String(on));
+    if (box) box.value = on ? ch.dataset.value : "";
+    return;
   }
   const sb = t.closest("[data-sendback]");
   if (sb) {
@@ -584,6 +591,19 @@ $("#sheet").addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target;
   if (f.id === "capture") return submitCapture(f);
+  if (f.dataset.answersForm !== undefined) {
+    const answers = [...f.querySelectorAll("textarea[data-qid]")].map((t) => ({ id: Number(t.dataset.qid), answer: t.value.trim() })).filter((a) => a.answer);
+    if (!answers.length) { toast("Write or pick at least one answer"); return; }
+    const btn = f.querySelector("button[type=submit]");
+    btn.disabled = true;
+    try {
+      await api("POST", `/api/cards/${state.card.id}/answers`, { answers });
+      f.querySelectorAll("textarea").forEach((t) => (t.value = ""));
+      toast(answers.length > 1 ? `Sent ${answers.length} answers` : "Answered");
+      await refresh(state.card.id);
+    } finally { btn.disabled = false; }
+    return;
+  }
   const ta = f.querySelector("textarea");
   const text = ta.value.trim();
   if (!text) return;

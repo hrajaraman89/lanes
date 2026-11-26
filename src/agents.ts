@@ -83,20 +83,34 @@ export function enqueue(cardId: number, reason: string, actor: store.Actor = "sy
  * Hari acted on a card an agent owns (moved it, or commented): resume that card's session with the update.
  * Queued behind a run that's still going on the same card.
  */
+const answerTimers = new Map<number, ReturnType<typeof setTimeout>>();
+const ANSWER_IDLE_MS = Number(process.env.LANES_ANSWER_IDLE_SEC ?? 120) * 1000;
+
 export function onHumanAction(e: { card_id: number | null; kind: string; actor: string; payload: any }) {
-  if (!e.card_id || e.actor !== "human" || !["lane_moved", "commented"].includes(e.kind)) return;
+  if (!e.card_id || e.actor !== "human" || !["lane_moved", "commented", "answered", "answered_idle", "answered_batch"].includes(e.kind)) return;
   const c = store.getCard(e.card_id);
   if (!c) return;
+  // Answers resume the agent once nothing is left open, or 2 minutes after the last answer (a question can stop
+  // mattering, e.g. "if A: …" when he rejected A). Several answers in a row make one run.
+  if (e.kind.startsWith("answered")) { clearTimeout(answerTimers.get(c.id)); answerTimers.delete(c.id); }
+  if (e.kind === "answered") {
+    if ((c as any).open_questions > 0) {
+      answerTimers.set(c.id, setTimeout(() => { answerTimers.delete(c.id); onHumanAction({ ...e, kind: "answered_idle" }); }, ANSWER_IDLE_MS));
+      return;
+    }
+  }
   const p = store.getProject(c.project_id)!;
   if (!autoEnabled(p)) return;
   const last = store.db.query("SELECT * FROM agents WHERE card_id = ? AND session_uuid IS NOT NULL ORDER BY id DESC LIMIT 1").get(c.id) as Agent | null;
   if (!last?.session_uuid) return;
   if (e.kind === "lane_moved" && /^backlog$/i.test(e.payload.to)) return;
-  const what = e.kind === "lane_moved" ? `he moved it from ${e.payload.from} to ${e.payload.to}.` : `he commented: "${e.payload.text}"`;
+  const what = e.kind === "lane_moved" ? `he moved it from ${e.payload.from} to ${e.payload.to}.`
+    : e.kind.startsWith("answered") ? "he answered your questions (see below; any still open he skipped, so use your judgement or the default)."
+    : `he commented: "${e.payload.text}"`;
   // Fold a move that follows a comment (Send back) into one resume: drop a resume still waiting in the queue.
   store.db.query("DELETE FROM agents WHERE card_id = ? AND state = 'queued' AND resume_uuid IS NOT NULL").run(c.id);
   store.db.query("INSERT INTO agents (card_id, reason, resume_uuid, prompt) VALUES (?, ?, ?, ?)")
-    .run(c.id, e.kind === "lane_moved" ? `moved to ${e.payload.to}` : "comment", last.session_uuid, resumePrompt(c.id, what));
+    .run(c.id, e.kind === "lane_moved" ? `moved to ${e.payload.to}` : e.kind.startsWith("answered") ? "answers" : "comment", last.session_uuid, resumePrompt(c.id, what));
   store.addCardEvent(c.id, "agent_queued", "system", { reason: "resume", what });
   queueMicrotask(tick);
 }
