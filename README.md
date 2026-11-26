@@ -219,6 +219,8 @@ What a run does (the brief is in `src/brief.ts`, `agentBrief`):
 - **Evidence → Building with a comment:** it reworks and returns it to Evidence.
 - **A comment on its own:** it's your instruction for that card.
 
+Answering its questions resumes it too: answers sent together with the card's single **Send answers** button make one resume right away (blanks stay open); an answer sent on its own resumes once nothing is left open, or 2 minutes after the last answer. **Run again** also continues the same session rather than starting over.
+
 A resume waits if the card's previous run is still going. "Waiting on you" on the board lists every card with an open question, a "Blocked:" status, or a card sitting in Decisions or Evidence.
 
 **Guardrails.** Every run gets a permission rule that denies file edits inside the project's repo path (the primary checkout other sessions share), and its brief says triage and design are read-only. All code changes happen in a claimed build lane. Runs launch fully detached (own session, parent re-homed to launchd), so nothing that stops Lanes can kill them.

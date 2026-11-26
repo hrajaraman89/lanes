@@ -71,6 +71,18 @@ export function enqueue(cardId: number, reason: string, actor: store.Actor = "sy
   if (!p.repo_path) throw new store.HttpError(400, `project ${p.key} has no repo path`);
   const live = store.db.query("SELECT id FROM agents WHERE card_id = ? AND state IN ('queued','running')").get(cardId);
   if (live) return latestForCard(cardId)!;
+  // "Run again" continues the card's existing session (it keeps its context) instead of starting over.
+  const last = reason === "manual"
+    ? store.db.query("SELECT * FROM agents WHERE card_id = ? AND session_uuid IS NOT NULL ORDER BY id DESC LIMIT 1").get(cardId) as Agent | null
+    : null;
+  if (last?.session_uuid) {
+    const what = "he asked you to continue (Run again). Act on his latest answers and comments below.";
+    store.db.query("INSERT INTO agents (card_id, reason, resume_uuid, prompt) VALUES (?, ?, ?, ?)")
+      .run(cardId, "run again", last.session_uuid, resumePrompt(cardId, what));
+    store.addCardEvent(cardId, "agent_queued", actor === "human" ? "human" : "system", { reason: "resume", what });
+    queueMicrotask(tick);
+    return latestForCard(cardId)!;
+  }
   store.db.query("INSERT INTO agents (card_id, reason) VALUES (?, ?)").run(cardId, reason);
   // A status here also tells an orchestrator's triage to skip this card (workflow: skip cards whose status is set).
   store.updateCard(cardId, { status: "Queued for the triage agent." }, "claude");
