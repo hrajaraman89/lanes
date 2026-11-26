@@ -9,18 +9,23 @@ const TOKEN = process.env.LANES_TOKEN ?? "";
 
 const HELP = `lanes: read and write the Lanes board (server at ${BASE})
 
-  lanes project add <name> [--repo PATH] [--lanes A,B,C]
+  lanes project add <key> [--name "Display name"] [--repo PATH] [--lanes A,B,C]
   lanes project list [--json]
+  lanes project playbook <key> [--file f.md | --reset] [--session-lane Spec]
+      Print or set what each lane means for the card sessions (markdown).
 
   lanes card create --project P --title T [--lane L] [--spec-file f.md | --spec TEXT]
                     [--session local_x] [--status TEXT] [--json]
   lanes card update <id> [--lane L] [--status TEXT] [--session ID] [--title T] [--branch B]
                     [--spec-file f.md | --spec TEXT] [--json]
   lanes card get <id> [--json]
+  lanes card claim <id> [session-id]   Take ownership (defaults to this Claude session's ids)
+  lanes card brief <id>                Starting prompt for the card's own session
+  lanes card request-session <id>      Ask the dispatcher for a session now
   lanes list [--project P] [--lane L] [--json]
 
-  lanes backlog add "text" [--image f.png ...] [--project P] [--from WHO]
-      Quick capture into Backlog. Wakes \`lanes wait\` (kind backlog_added).
+  lanes backlog add "text" [--image f.png ...] [--project P] [--from WHO] [--lane Spec]
+      Quick capture into Backlog (or another lane). Wakes \`lanes wait\` (kind backlog_added).
   lanes attach <card> <file> [file ...]
 
   lanes import <file.json>          (also: lanes --import <file.json>)
@@ -30,10 +35,12 @@ const HELP = `lanes: read and write the Lanes board (server at ${BASE})
   lanes ask <card> "question" [--choices a,b,c]
   lanes log <card> "note"
 
-  lanes wait [--project P] [--since EVENT_ID] [--timeout 3000s]
-      Blocks until a human event (lane move, answer, comment) arrives after --since,
+  lanes wait [--project P] [--card ID] [--kind K[,K]] [--since EVENT_ID] [--timeout 3000s]
+      Blocks until a human event (lane move, answer, comment, capture) arrives after --since,
       prints each pending event as one JSON line, exits 0. Exits 2 on timeout.
       Without --since it only reports events that happen after it starts.
+      --card: only that card (what a card's own session runs).
+      --kind: only these kinds, from anyone (the dispatcher runs --kind needs_session).
 
 Env: LANES_URL (default http://localhost:4747), LANES_TOKEN (if the server sets one).`;
 
@@ -119,6 +126,9 @@ function parseDuration(s: string | undefined, dflt: number): number {
 // ---------- wait ----------
 async function wait(flags: Record<string, string | true>) {
   const project = str(flags.project);
+  const card = str(flags.card);
+  const kind = str(flags.kind);
+  if (card && !/^\d+$/.test(card)) die("--card must be a card id");
   const deadline = Date.now() + parseDuration(str(flags.timeout), 3000 * 1000);
   let since: number | undefined = str(flags.since) !== undefined ? Number(flags.since) : undefined;
   if (since !== undefined && !Number.isFinite(since)) die("--since must be an event id (number)");
@@ -130,7 +140,9 @@ async function wait(flags: Record<string, string | true>) {
       // so nothing that happens after `lanes wait` starts can be missed, even across restarts.
       if (since === undefined) since = (await call("GET", "/api/health")).max_event_id as number;
       const left = Math.max(1, Math.min(55, Math.ceil((deadline - Date.now()) / 1000)));
-      const qs = new URLSearchParams({ since: String(since), actor: "human", timeout: String(left) });
+      const qs = new URLSearchParams({ since: String(since), timeout: String(left) });
+      if (kind) qs.set("kind", kind); else qs.set("actor", "human");
+      if (card) qs.set("card", card);
       if (project) qs.set("project", project);
       const ctl = new AbortController();
       const kill = setTimeout(() => ctl.abort(), (left + 15) * 1000);
@@ -171,15 +183,32 @@ switch (cmd) {
   case "project": {
     const { pos, flags } = parse(rest);
     if (sub === "add") {
-      if (!pos[0]) die("usage: lanes project add <name> [--repo PATH] [--lanes A,B,C]");
+      if (!pos[0]) die("usage: lanes project add <key> [--name NAME] [--repo PATH] [--lanes A,B,C]");
       const lanes = str(flags.lanes)?.split(",").map((s) => s.trim()).filter(Boolean);
-      const p = await req("POST", "/api/projects", { name: pos[0], repo_path: str(flags.repo), lanes });
+      const p = await req("POST", "/api/projects", { key: pos[0], repo_path: str(flags.repo), lanes, display_name: str(flags.name) });
       console.log(asJson ? JSON.stringify(p, null, 2) : `project ${p.id} ${p.name}  lanes: ${p.lanes.join(" > ")}`);
     } else if (sub === "list") {
       const ps = await req("GET", "/api/projects");
       if (asJson) console.log(JSON.stringify(ps, null, 2));
       else for (const p of ps) console.log(`${p.id}  ${p.key}  ${p.name}  ${p.repo_path ?? ""}`);
-    } else die("usage: lanes project add|list");
+    } else if (sub === "playbook") {
+      const key = pos[0] ?? die("usage: lanes project playbook <key> [--file f.md | --reset] [--session-lane Lane]");
+      const file = str(flags.file);
+      const lane = str(flags["session-lane"]);
+      if (file || flags.reset || lane) {
+        const body: Record<string, unknown> = { key };
+        if (file) body.playbook = specFrom({ "spec-file": file });
+        if (flags.reset) body.playbook = "";
+        if (lane) body.session_lane = lane;
+        const p = await req("POST", "/api/projects", body);
+        console.log(`updated ${p.key}: playbook ${p.playbook ? "custom" : "default"}, session lane ${p.session_lane ?? "Spec"}`);
+      } else {
+        const res = await fetch(`${BASE}/api/projects/${encodeURIComponent(key)}/playbook`, { headers: TOKEN ? { authorization: `Bearer ${TOKEN}` } : {} }).catch((e) => die(`cannot reach ${BASE} (${e.message})`));
+        const text = await res.text();
+        if (!res.ok) die(`${res.status}: ${text}`);
+        console.log(text);
+      }
+    } else die("usage: lanes project add|list|playbook");
     break;
   }
 
@@ -222,7 +251,23 @@ switch (cmd) {
         for (const q of c.questions) console.log(`     Q${q.id}: ${q.text}${q.answer ? `  -> ${q.answer}` : "  (open)"}`);
         if (c.spec) console.log(`\n${c.spec}`);
       }
-    } else die("usage: lanes card create|update|get");
+    } else if (sub === "claim") {
+      const id = pos[0] ?? die("usage: lanes card claim <id> [session-id]");
+      const session = pos[1] ?? [process.env.CLAUDE_CODE_HOST_SESSION_ID, process.env.CLAUDE_CODE_SESSION_ID].filter(Boolean).join(" ");
+      if (!session) die("no session id: pass one, or run this inside a Claude Code session");
+      const c = await req("POST", `/api/cards/${id}/claim`, { session });
+      asJson ? console.log(JSON.stringify(c, null, 2)) : (console.log(`claimed #${c.id} for ${c.session_id}`));
+    } else if (sub === "brief") {
+      const id = pos[0] ?? die("usage: lanes card brief <id>");
+      const res = await fetch(`${BASE}/api/cards/${id}/brief`, { headers: TOKEN ? { authorization: `Bearer ${TOKEN}` } : {} }).catch((e) => die(`cannot reach ${BASE} (${e.message})`));
+      const text = await res.text();
+      if (!res.ok) die(`${res.status}: ${text}`);
+      console.log(text);
+    } else if (sub === "request-session") {
+      const id = pos[0] ?? die("usage: lanes card request-session <id>");
+      const e = await req("POST", `/api/cards/${id}/request-session`, {});
+      console.log(`requested a session for #${id} (event ${e.id})`);
+    } else die("usage: lanes card create|update|get|claim|brief|request-session");
     break;
   }
 
@@ -274,6 +319,7 @@ switch (cmd) {
     form.set("source", str(flags.source) ?? "cli");
     if (str(flags.project)) form.set("project", str(flags.project)!);
     if (str(flags.from)) form.set("from", str(flags.from)!);
+    if (str(flags.lane)) form.set("lane", str(flags.lane)!);
     for (const f of images) {
       if (!existsSync(f)) die(`no such file: ${f}`);
       form.append("files", Bun.file(f), basename(f));

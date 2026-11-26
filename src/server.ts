@@ -3,6 +3,7 @@ import { join } from "node:path";
 import * as store from "./db";
 import { renderMarkdown } from "./md";
 import { advertise } from "./mdns";
+import { cardBrief } from "./brief";
 
 const PORT = Number(process.env.LANES_PORT ?? 4747);
 const HOST = process.env.LANES_HOST ?? "0.0.0.0";
@@ -30,12 +31,13 @@ function withCard(e: store.Event) {
   const c = e.card_id ? store.getCard(e.card_id) : null;
   return {
     ...e,
-    card: c && { id: c.id, key: c.key, title: c.title, lane: c.lane, project: c.project, project_key: c.project_key, branch: c.branch, session_id: c.session_id, status: c.status, open_questions: c.open_questions },
+    card: c && { id: c.id, key: c.key, repo_path: store.getProject(c.project_id)?.repo_path ?? null, title: c.title, lane: c.lane, project: c.project, project_key: c.project_key, branch: c.branch, session_id: c.session_id, status: c.status, open_questions: c.open_questions },
   };
 }
 
 // ---------- long-poll waiters ----------
-type Waiter = { since: number; project?: string; actor?: string; resolve: (ev: store.Event[]) => void };
+type Filter = { since: number; project?: string; actor?: string; card?: number; kinds?: string[] };
+type Waiter = Filter & { resolve: (ev: store.Event[]) => void };
 const waiters = new Set<Waiter>();
 const sseClients = new Set<ReadableStreamDefaultController>();
 const enc = new TextEncoder();
@@ -49,7 +51,7 @@ store.onEvent((e) => {
   }
 });
 
-async function waitForEvents(f: { since: number; project?: string; actor?: string }, timeoutMs: number, signal: AbortSignal) {
+async function waitForEvents(f: Filter, timeoutMs: number, signal: AbortSignal) {
   const now = store.eventsSince(f);
   if (now.length || timeoutMs <= 0) return now;
   return new Promise<store.Event[]>((resolve) => {
@@ -70,10 +72,15 @@ async function api(req: Request, url: URL): Promise<Response> {
   if (p === "/api/health") return json({ ok: true, max_event_id: store.maxEventId() });
 
   if (p === "/api/projects" && m === "GET") return json(store.listProjects());
+  if ((r = p.match(/^\/api\/projects\/([^/]+)\/playbook$/)) && m === "GET") {
+    const proj = store.getProject(decodeURIComponent(r[1]));
+    if (!proj) throw new store.HttpError(404, "project not found");
+    return new Response(proj.playbook ?? store.DEFAULT_PLAYBOOK, { headers: { "content-type": "text/markdown; charset=utf-8" } });
+  }
   if (p === "/api/projects" && m === "POST") {
     const b = await body(req);
-    if (!b.name) throw new store.HttpError(400, "name is required");
-    return json(store.upsertProject(b.name, b.repo_path, b.lanes));
+    if (!b.key && !b.name) throw new store.HttpError(400, "key is required");
+    return json(store.upsertProject(b.key ?? b.name, b.repo_path, b.lanes, { name: b.display_name, playbook: b.playbook, session_lane: b.session_lane }));
   }
 
   if (p === "/api/cards" && m === "GET")
@@ -90,6 +97,13 @@ async function api(req: Request, url: URL): Promise<Response> {
     if (m === "PATCH") return json(store.updateCard(id, await body(req), actor));
     if (m === "DELETE") { store.deleteCard(id); return json({ ok: true }); }
   }
+  if ((r = p.match(/^\/api\/cards\/(\d+)\/brief$/)) && m === "GET")
+    return new Response(cardBrief(Number(r[1]), server.port!), { headers: { "content-type": "text/markdown; charset=utf-8" } });
+  if ((r = p.match(/^\/api\/cards\/(\d+)\/request-session$/)) && m === "POST")
+    return json(store.requestSession(Number(r[1]), actor, "requested"), 201);
+  if ((r = p.match(/^\/api\/cards\/(\d+)\/claim$/)) && m === "POST")
+    return json(store.claimCard(Number(r[1]), String((await body(req)).session ?? ""), actor));
+
   if ((r = p.match(/^\/api\/cards\/(\d+)\/links$/)) && m === "POST") {
     const b = await body(req);
     return json(store.addLink(Number(r[1]), b.label, b.url, actor), 201);
@@ -112,7 +126,9 @@ async function api(req: Request, url: URL): Promise<Response> {
     const sinceParam = url.searchParams.get("since");
     const since = sinceParam === null || sinceParam === "" ? store.maxEventId() : Number(sinceParam);
     const timeout = Math.min(Number(url.searchParams.get("timeout") ?? 0), 120) * 1000;
-    const f = { since, project: url.searchParams.get("project") ?? undefined, actor: url.searchParams.get("actor") ?? undefined };
+    const kinds = url.searchParams.get("kind")?.split(",").map((k) => k.trim()).filter(Boolean);
+    const card = Number(url.searchParams.get("card")) || undefined;
+    const f: Filter = { since, project: url.searchParams.get("project") ?? undefined, actor: url.searchParams.get("actor") || undefined, card, kinds };
     const ev = await waitForEvents(f, timeout, req.signal);
     return json({ since, max_event_id: store.maxEventId(), events: ev.map(withCard) });
   }
@@ -143,10 +159,10 @@ async function api(req: Request, url: URL): Promise<Response> {
       const form = await req.formData();
       const files = [...form.values()].filter((v): v is File => typeof v !== "string");
       const s = (k: string) => (typeof form.get(k) === "string" ? (form.get(k) as string) : undefined);
-      return json(await store.addBacklog({ text: s("text") ?? "", project: s("project"), source: s("source"), from: s("from"), files }), 201);
+      return json(await store.addBacklog({ text: s("text") ?? "", project: s("project"), source: s("source"), from: s("from"), lane: s("lane"), files }), 201);
     }
     const b = await body(req);
-    return json(await store.addBacklog({ text: b.text ?? "", project: b.project, source: b.source, from: b.from }), 201);
+    return json(await store.addBacklog({ text: b.text ?? "", project: b.project, source: b.source, from: b.from, lane: b.lane }), 201);
   }
 
   if ((r = p.match(/^\/api\/cards\/(\d+)\/attachments$/)) && m === "POST") {

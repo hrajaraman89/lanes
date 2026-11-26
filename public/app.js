@@ -222,8 +222,20 @@ async function loadCard() {
   openSheet();
 }
 
-function sessionControls(sid) {
-  if (!sid) return "";
+function sessionLaneOf(p) {
+  const want = (p?.session_lane || "Spec").toLowerCase();
+  return p?.lanes.find((l) => l.toLowerCase() === want) || p?.lanes[1];
+}
+
+function sessionControls(sid, c) {
+  if (!sid) {
+    if (!c || c.lane === c.lanes[c.lanes.length - 1]) return "";
+    const pending = c.session_requested_at
+      ? `<span class="pending">Session requested ${ago(c.session_requested_at)}; waiting for the dispatcher to start it.</span>`
+      : "";
+    return `<div class="d-sub" style="margin-top:8px">${pending}
+      <button class="btn small ${pending ? "" : "primary"}" data-request-session>${pending ? "Request again" : "Start session"}</button></div>`;
+  }
   const ids = String(sid).split(/[\s,]+/).filter(Boolean);
   const local = ids.find((x) => /^local_[A-Za-z0-9-]{1,64}$/.test(x));
   const open = local
@@ -241,6 +253,8 @@ const KIND_TEXT = {
   asked: (p) => `asked: <span class="txt">${esc(p.text)}</span>`,
   commented: (p) => `<span class="txt">${esc(p.text)}</span>`,
   backlog_added: (p) => `added to Backlog${p.source ? ` via ${esc(p.source)}` : ""}${p.attachments?.length ? ` with ${p.attachments.length} file${p.attachments.length > 1 ? "s" : ""}` : ""}`,
+  needs_session: (p) => `requested a Claude session for this card${p.reason === "requested" ? "" : ` (entered ${esc(p.lane)})`}`,
+  claimed: (p) => `session <span class="session">${esc(p.session_id)}</span> took this card`,
   attached: (p) => `attached ${(p.files || []).map(esc).join(", ")}`,
   linked: (p) => `linked <a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.label)}</a>`,
   updated: (p) => `updated ${Object.entries(p).map(([k, v]) => k === "status" ? `status: <span class="txt">${esc(v)}</span>` : esc(k)).join(", ")}`,
@@ -274,7 +288,7 @@ function renderDetail() {
     <div class="d-sub"><span class="chip">${esc(c.lane)}</span><span>#${c.id}</span><span>updated ${ago(c.updated_at)}</span>
       ${c.source && c.source !== "import" ? `<span>· via ${esc(c.source)}${c.source_from ? ` from ${esc(c.source_from)}` : ""}</span>` : ""}
       ${c.branch ? `<span class="session">${esc(c.branch)}</span>` : ""}</div>
-    ${sessionControls(c.session_id)}
+    ${sessionControls(c.session_id, c)}
     ${c.status ? `<section class="block"><h3>Status</h3><div class="status-note">${esc(c.status)}</div></section>` : ""}
     ${open.length ? `<section class="block"><h3>Open questions (${open.length})</h3>${open.map(qHTML).join("")}</section>` : ""}
     <section class="block"><h3>Move to</h3><div class="move">
@@ -292,7 +306,7 @@ function renderDetail() {
     ${answered.length ? `<section class="block"><h3>Answered</h3>${answered.map(qHTML).join("")}</section>` : ""}
     <section class="block comment"><h3>Activity</h3>
       <form data-comment><textarea name="comment" rows="1" placeholder="Comment for Claude…"></textarea><button class="btn primary" type="submit">Post</button></form>
-      <ul class="log">${c.events.map((e) => `<li><span class="who ${e.actor}">${e.actor === "human" ? "You" : "Claude"}</span> ${(KIND_TEXT[e.kind] || (() => esc(e.kind)))(e.payload)} <span class="when">· ${ago(e.created_at)}</span></li>`).join("")}</ul>
+      <ul class="log">${c.events.map((e) => `<li><span class="who ${e.actor}">${e.actor === "human" ? "You" : e.actor === "system" ? "Lanes" : "Claude"}</span> ${(KIND_TEXT[e.kind] || (() => esc(e.kind)))(e.payload)} <span class="when">· ${ago(e.created_at)}</span></li>`).join("")}</ul>
     </section>`;
 
   for (const [k, v] of Object.entries(drafts)) { const t = $(`#detail textarea[name="${k}"]`); if (t) t.value = v; }
@@ -313,9 +327,13 @@ function openCapture() {
   capture.files = [];
   $("#detail").innerHTML = `
     <div class="d-head"><button class="back" data-close>‹ Cancel</button><span class="spacer"></span></div>
-    <h1 id="d-title">Add to Backlog</h1>
+    <h1 id="d-title">Add a card</h1>
     <form id="capture" class="capture">
       <select name="project" aria-label="Project">${state.projects.map((p) => `<option value="${esc(p.key)}" ${p.key === state.project?.key ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select>
+      <div class="seg" role="radiogroup" aria-label="Lane">
+        <label><input type="radio" name="lane" value="backlog" checked><span>Backlog<small>capture for later</small></span></label>
+        <label><input type="radio" name="lane" value="session"><span>${esc(sessionLaneOf(state.project) || "Spec")}<small>start a session now</small></span></label>
+      </div>
       <textarea name="text" rows="5" placeholder="What's the idea, bug or ask? First line becomes the title." autofocus></textarea>
       <div class="thumbs" id="thumbs"></div>
       <div class="capture-actions">
@@ -379,6 +397,11 @@ async function submitCapture(f) {
   fd.set("text", text);
   fd.set("project", f.project.value);
   fd.set("source", "ui");
+  if (f.lane.value === "session") {
+    const proj = state.projects.find((p) => p.key === f.project.value);
+    const lane = sessionLaneOf(proj);
+    if (lane) fd.set("lane", lane);
+  }
   for (const file of capture.files) fd.append("files", file, file.name || "photo.jpg");
   const headers = {};
   const token = store.get("lanes-token");
@@ -394,7 +417,7 @@ async function submitCapture(f) {
     const proj = state.projects.find((p) => p.key === f.project.value) || state.projects[0];
     state.lane = out.lane;
     store.set(`lanes-lane:${proj.key}`, out.lane);
-    toast("Added to Backlog");
+    toast(`Added to ${out.lane}`);
     state.project = null; // force board reload for the target project
     go(proj.key);
   } catch (err) {
@@ -438,6 +461,11 @@ $("#sheet").addEventListener("click", async (e) => {
     ans.disabled = true;
     await api("POST", `/api/questions/${ans.dataset.answer}/answer`, { answer: ans.dataset.value }).finally(() => (ans.disabled = false));
     toast("Answered");
+    return refresh(state.card.id);
+  }
+  if (t.closest("[data-request-session]")) {
+    await api("POST", `/api/cards/${state.card.id}/request-session`, {});
+    toast("Session requested");
     return refresh(state.card.id);
   }
   const cp = t.closest("[data-copy]");

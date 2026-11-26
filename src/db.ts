@@ -4,7 +4,7 @@ import { basename, dirname, extname, join } from "node:path";
 
 export const DEFAULT_LANES = ["Backlog", "Spec", "Design", "Decisions", "Building", "Evidence", "Approved", "Shipped"];
 
-export type Actor = "human" | "claude";
+export type Actor = "human" | "claude" | "system";
 
 const path = process.env.LANES_DB ?? join(import.meta.dir, "..", "data", "lanes.db");
 export const DATA_DIR = dirname(path);
@@ -85,6 +85,9 @@ addColumn("cards", "key", "TEXT");                    // stable import key, uniq
 addColumn("cards", "branch", "TEXT");
 addColumn("cards", "source", "TEXT");                 // ui | email | cli | import
 addColumn("cards", "source_from", "TEXT");
+addColumn("cards", "session_requested_at", "TEXT"); // set when a needs_session event was emitted
+addColumn("projects", "playbook", "TEXT");           // markdown: what each lane means; null = default
+addColumn("projects", "session_lane", "TEXT");       // lane where a card gets its own session; null = "Spec"
 db.exec(`
 UPDATE projects SET key = name WHERE key IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_key ON projects(key);
@@ -96,6 +99,7 @@ const now = () => new Date().toISOString();
 // ---------- projects ----------
 export type Project = {
   id: number; key: string; name: string; repo_path: string | null; lanes: string[];
+  playbook: string | null; session_lane: string | null;
   meta: { links?: { label: string; url: string }[]; sessions?: Record<string, string> }; created_at: string;
 };
 const rowToProject = (r: any): Project => ({ ...r, lanes: JSON.parse(r.lanes), meta: JSON.parse(r.meta || "{}") });
@@ -112,7 +116,8 @@ export function getProject(ref: string | number): Project | null {
   return r ? rowToProject(r) : null;
 }
 export function upsertProject(
-  ref: string, repo_path?: string | null, lanes?: string[], extra: { name?: string; meta?: Project["meta"] } = {},
+  ref: string, repo_path?: string | null, lanes?: string[],
+  extra: { name?: string; meta?: Project["meta"]; playbook?: string | null; session_lane?: string | null } = {},
 ): Project {
   const existing = getProject(ref);
   if (existing) {
@@ -123,6 +128,8 @@ export function upsertProject(
       extra.meta ? JSON.stringify(extra.meta) : null,
       existing.id,
     );
+    if (extra.playbook !== undefined) db.query("UPDATE projects SET playbook = ? WHERE id = ?").run(extra.playbook || null, existing.id);
+    if (extra.session_lane !== undefined) db.query("UPDATE projects SET session_lane = ? WHERE id = ?").run(extra.session_lane || null, existing.id);
     return getProject(existing.id)!;
   }
   const r = db
@@ -135,7 +142,7 @@ export function upsertProject(
 export type Card = {
   id: number; project_id: number; project: string; project_key: string; key: string | null; title: string; spec: string;
   lane: string; session_id: string | null; status: string; branch: string | null; source: string | null;
-  source_from: string | null; position: number; created_at: string; updated_at: string;
+  source_from: string | null; session_requested_at: string | null; position: number; created_at: string; updated_at: string;
   open_questions: number; attachment_count: number;
 };
 const CARD_SELECT = `
@@ -207,6 +214,8 @@ export function createCard(input: NewCard, actor: Actor, eventKind: string | nul
         input.key ?? null, input.branch ?? null, input.source ?? null, input.source_from ?? null,
       );
     if (eventKind) addEvent(r.id, eventKind, actor, { title: input.title, lane, ...(input.source ? { source: input.source } : {}), ...(input.source_from ? { from: input.source_from } : {}) });
+    // eventKind null = the caller emits its own events (and requests a session) afterwards.
+    if (eventKind && input.source !== "import") maybeRequestSession(r.id, actor, "created");
     return getCard(r.id)!;
   })();
 }
@@ -215,10 +224,12 @@ export function updateCard(
   id: number,
   patch: { lane?: string; status?: string; session_id?: string; spec?: string; title?: string; branch?: string; position?: number },
   actor: Actor,
+  opts: { fromImport?: boolean } = {},
 ) {
   const card = getCard(id);
   if (!card) throw new HttpError(404, `card ${id} not found`);
   const p = getProject(card.project_id)!;
+  if (patch.session_id !== undefined) patch.session_id = String(patch.session_id).trim() || (null as any);
   return db.transaction(() => {
     const changed: Record<string, unknown> = {};
     if (patch.lane !== undefined) {
@@ -237,10 +248,68 @@ export function updateCard(
     if (Object.keys(changed).length && !(Object.keys(changed).length === 1 && "position" in changed)) {
       addEvent(id, "updated", actor, changed);
     }
+    if ("session_id" in changed && !changed.session_id) db.query("UPDATE cards SET session_requested_at = NULL WHERE id = ?").run(id);
     db.query("UPDATE cards SET updated_at = ? WHERE id = ?").run(now(), id);
+    if (patch.lane !== undefined && !opts.fromImport) maybeRequestSession(id, actor, "lane_moved");
     return getCard(id)!;
   })();
 }
+
+// ---------- one session per card ----------
+/** The lane where a card gets its own Claude session (project setting, default "Spec"). */
+export function sessionLane(p: Project): string {
+  const want = p.session_lane ?? "Spec";
+  return p.lanes.find((l) => l.toLowerCase() === want.toLowerCase()) ?? p.lanes[Math.min(1, p.lanes.length - 1)];
+}
+
+/**
+ * Emits one `needs_session` (actor=system) when a card is at or past the session lane, before the
+ * last lane, and has no session yet. The dispatcher listens for these with `lanes wait --kind needs_session`.
+ */
+function maybeRequestSession(cardId: number, by: Actor, reason: string) {
+  const c = getCard(cardId)!;
+  if (c.session_id || c.session_requested_at) return;
+  const p = getProject(c.project_id)!;
+  const i = p.lanes.indexOf(c.lane);
+  if (i < p.lanes.indexOf(sessionLane(p)) || i === p.lanes.length - 1) return;
+  requestSession(cardId, by, reason);
+}
+
+/** Ask the dispatcher for a session now (also the card page's "Start session" button). */
+export function requestSession(cardId: number, by: Actor, reason = "requested") {
+  const c = getCard(cardId);
+  if (!c) throw new HttpError(404, `card ${cardId} not found`);
+  if (c.session_id) throw new HttpError(409, `card ${cardId} already has session ${c.session_id}`);
+  const p = getProject(c.project_id)!;
+  db.query("UPDATE cards SET session_requested_at = ? WHERE id = ?").run(now(), cardId);
+  return addEvent(cardId, "needs_session", "system", {
+    title: c.title, lane: c.lane, repo_path: p.repo_path, requested_by: by, reason,
+  });
+}
+
+/** A session takes ownership of a card: records its ids. */
+export function claimCard(cardId: number, session: string, actor: Actor) {
+  const c = getCard(cardId);
+  if (!c) throw new HttpError(404, `card ${cardId} not found`);
+  const ids = session.split(/[\s,]+/).filter(Boolean).join(" ");
+  if (!ids) throw new HttpError(400, "session id is required");
+  db.query("UPDATE cards SET session_id = ?, updated_at = ? WHERE id = ?").run(ids, now(), cardId);
+  addEvent(cardId, "claimed", actor, { session_id: ids, previous: c.session_id });
+  return getCard(cardId)!;
+}
+
+export const DEFAULT_PLAYBOOK = `| Lane | What the card's session does | Who moves it on |
+|---|---|---|
+| **Backlog** | Nothing yet (it has no session). | Hari, or the orchestrator when triaging |
+| **Spec** | Write the spec into the card (\`lanes card update --spec-file\`). Ask anything unclear with \`lanes ask\` (give choices when you can). Keep the status note current. | **Hari** → Design |
+| **Design** | Make the design: mockups or a design note, published as an artifact and linked with \`lanes link add\`. | **You** → Decisions when the design is ready |
+| **Decisions** | Turn every open choice into a \`lanes ask\` question with choices. Apply the answers to the spec/design. | **Hari** → Building |
+| **Building** | Build it on a branch or worktree per the repo's rules (read its CLAUDE.md). Record the branch with \`lanes card update --branch\`. Run the tests. | **You** → Evidence when it's done and green |
+| **Evidence** | Publish evidence (screenshots, test results) as an artifact, link it, attach key screenshots with \`lanes attach\`. | **Hari** → Approved, or back to Building with a comment |
+| **Approved** | Land it per the repo's rules (merge, deploy, release steps). Keep the status note current. | **You** → Shipped once it's live |
+| **Shipped** | Write the final status note, stop waiting, and end. | — |
+
+For a lane not listed here, do what its name says, and ask Hari with \`lanes ask\` if that's unclear. If Hari moves the card backwards, redo that lane's work using his latest comments and answers. Treat every comment as an instruction for this card.`;
 
 export function deleteCard(id: number) {
   db.query("DELETE FROM cards WHERE id = ?").run(id);
@@ -328,23 +397,25 @@ export async function addAttachments(cardId: number, files: File[], actor: Actor
 
 // ---------- backlog capture ----------
 /** Quick capture: text (+ files) becomes a card in the project's Backlog lane and emits a human `backlog_added` event. */
-export async function addBacklog(input: { text: string; project?: string; source?: string; from?: string; files?: File[] }) {
+export async function addBacklog(input: { text: string; project?: string; source?: string; from?: string; files?: File[]; lane?: string }) {
   const text = (input.text ?? "").replace(/\r\n?/g, "\n").trim();
   const files = (input.files ?? []).filter((f) => f && typeof f !== "string" && f.size);
   if (!text && !files.length) throw new HttpError(400, "text or a file is required");
   const ref = input.project || process.env.LANES_DEFAULT_PROJECT;
   const p = ref ? getProject(ref) ?? upsertProject(ref) : listProjects().sort((a, b) => a.id - b.id)[0] ?? upsertProject("inbox");
-  const lane = p.lanes.find((l) => l.toLowerCase() === "backlog") ?? p.lanes[0];
+  const backlogLane = p.lanes.find((l) => l.toLowerCase() === "backlog") ?? p.lanes[0];
+  const lane = input.lane ? resolveLane(p, input.lane) : backlogLane;
   const firstLine = text.split("\n").find((l) => l.trim())?.trim() ?? "";
   const title = firstLine ? (firstLine.length > 90 ? firstLine.slice(0, 87) + "…" : firstLine) : `Image${files.length > 1 ? "s" : ""} ${new Date().toLocaleString()}`;
   const source = ["ui", "email", "cli"].includes(input.source ?? "") ? input.source : input.source ? String(input.source).slice(0, 20) : "api";
   // Create quietly, attach, then emit a single backlog_added event so a waiter sees the files too.
   const card = createCard({ project: p.key, title, lane, spec: text, source, source_from: input.from?.slice(0, 200) }, "human", null);
   const atts = await addAttachments(card.id, files, "human", true);
-  addEvent(card.id, "backlog_added", "human", {
-    title, text, source, from: input.from ?? null,
+  addEvent(card.id, lane === backlogLane ? "backlog_added" : "created", "human", {
+    title, lane, text, source, from: input.from ?? null,
     attachments: atts.map((a) => ({ id: a.id, filename: a.filename, mime: a.mime, url: a.url, local_path: a.local_path })),
   });
+  maybeRequestSession(card.id, "human", "created");
   return getCardFull(card.id)!;
 }
 
@@ -379,7 +450,7 @@ export function importData(data: ImportFile) {
       } else {
         id = row.id;
         const before = getCard(id)!;
-        const after = updateCard(id, { title: c.title, lane: c.lane, status: c.status, branch: c.branch, spec: c.spec, session_id: c.session }, "claude");
+        const after = updateCard(id, { title: c.title, lane: c.lane, status: c.status, branch: c.branch, spec: c.spec, session_id: c.session }, "claude", { fromImport: true });
         const same = ["title", "lane", "status", "branch", "spec", "session_id"].every((k) => (before as any)[k] === (after as any)[k]);
         same ? summary.unchanged++ : summary.updated++;
       }
@@ -424,10 +495,12 @@ export function maxEventId(): number {
   return (db.query("SELECT COALESCE(MAX(id), 0) AS m FROM events").get() as any).m;
 }
 
-export function eventsSince(f: { since: number; project?: string; actor?: string; limit?: number }): Event[] {
+export function eventsSince(f: { since: number; project?: string; actor?: string; card?: number; kinds?: string[]; limit?: number }): Event[] {
   const where = ["e.id > ?"];
   const args: any[] = [f.since];
   if (f.actor) { where.push("e.actor = ?"); args.push(f.actor); }
+  if (f.card) { where.push("e.card_id = ?"); args.push(f.card); }
+  if (f.kinds?.length) { where.push(`e.kind IN (${f.kinds.map(() => "?").join(",")})`); args.push(...f.kinds); }
   if (f.project) {
     const p = getProject(f.project);
     if (!p) return [];

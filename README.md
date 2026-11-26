@@ -75,15 +75,19 @@ It talks to `LANES_URL` (default `http://localhost:4747`). Every write it makes 
 ```
 lanes project add <key> [--repo PATH] [--lanes A,B,C]     # create, or update repo/lanes
 lanes project list [--json]
+lanes project playbook <key> [--file f.md | --reset] [--session-lane Spec]
 
 lanes card create --project P --title T [--lane L] [--spec-file f.md | --spec TEXT]
                   [--session local_x] [--status TEXT] [--json]
 lanes card update <id> [--lane L] [--status TEXT] [--session ID] [--title T] [--branch B]
                   [--spec-file f.md | --spec TEXT] [--json]
 lanes card get <id> [--json]          # --json includes links, questions, attachments, events, lanes
+lanes card claim <id> [session-id]    # take ownership; defaults to this Claude session's ids
+lanes card brief <id>                 # starting prompt for the card's own session
+lanes card request-session <id>       # ask the dispatcher for a session now
 lanes list [--project P] [--lane L] [--json]
 
-lanes backlog add "text" [--image f.png ...] [--project P] [--from WHO]
+lanes backlog add "text" [--image f.png ...] [--project P] [--from WHO] [--lane Spec]
 lanes attach <card> <file> [file ...] # e.g. a screenshot as evidence
 lanes link add <card> <label> <url>   # http(s):// or claude:// only
 lanes ask <card> "question" [--choices a,b,c]
@@ -91,7 +95,7 @@ lanes log <card> "note"               # shows in the card's activity
 
 lanes import <file.json>              # also: lanes --import <file.json>
 
-lanes wait [--project P] [--since EVENT_ID] [--timeout 3000s]
+lanes wait [--project P] [--card ID] [--kind K[,K]] [--since EVENT_ID] [--timeout 3000s]
 ```
 
 `--spec-file -` reads the spec from stdin. `--image` takes several files (`--image a.png b.png`) or can repeat. Lane names are case-insensitive but must be one of the project's lanes. Default lanes: **Backlog, Spec, Design, Decisions, Building, Evidence, Approved, Shipped**. Change them per project with `lanes project add ffft --lanes "Backlog,Spec,Building,Done"`.
@@ -141,6 +145,10 @@ Event kinds and payloads:
 | `backlog_added` | `{title, text, source, from, attachments:[{id, filename, mime, url, local_path}]}` |
 | `updated` | `{changed fields}` |
 | `attached` | `{files}` |
+| `created` | a card added from "+ Add" straight into Spec (or another non-Backlog lane) |
+| `needs_session` | `{title, lane, repo_path, requested_by, reason}`. Actor `system`, so only `--kind needs_session` sees it |
+
+`--card ID` limits it to one card, which is what a card's own session runs. `--kind` limits it to those kinds from any actor, which is how the dispatcher hears `needs_session`.
 
 The cursor is the event id. Pass the largest `id` you printed as `--since` on the next run and nothing is ever skipped. Without `--since`, it pins the cursor to the server's latest event id when it first connects. If the server is down or restarts, `wait` retries with backoff (logging to stderr) and resumes from the same cursor.
 
@@ -152,6 +160,7 @@ The cursor is the event id. Pass the largest `id` you printed as `--since` on th
 |---|---|
 | `text` | Note; the first line becomes the title |
 | `project` | Key or name; optional, defaults to `LANES_DEFAULT_PROJECT` or the oldest project |
+| `lane` | Optional; default Backlog. A lane at or past the session lane also asks for a session |
 | `source` | `ui` \| `email` \| `cli` (anything else is kept as given; default `api`) |
 | `from` | Who sent it; shown on the card |
 | any file fields | Stored under `data/attachments/<card>/` |
@@ -163,33 +172,44 @@ curl -F text='Add dips to the library' -F source=email -F from=someone@example.c
      -F project=ffft -F files=@photo.jpg http://localhost:4747/api/backlog
 ```
 
-## How a Claude orchestrator uses this
+## One Claude session per card
 
-1. **Create a card per piece of work**, with the spec and the session doing it:
-   ```bash
-   lanes card create --project ffft --title "Rest timer survives backgrounding" \
-     --lane Spec --spec-file spec.md --session local_3b217c55-… --json
-   ```
-   Write the desktop `local_…` id (that's what makes "Open session" work). Add the CLI UUID too if you have it, space-separated: `--session "local_… 0cbc61b1-…"`.
-2. **Keep it current** as work moves:
-   - `lanes card update 12 --status "Build green; screenshots next" --branch item/x`
-   - `lanes link add 12 Evidence https://claude.ai/artifact/…`
-   - `lanes attach 12 shot.png`
-   - `lanes card update 12 --lane Evidence`
-3. **Ask instead of blocking in chat:** `lanes ask 12 "Live Activity or notification?" --choices "Live Activity,Notification"`. Hari answers from the phone.
-4. **Wait for Hari under the Monitor tool**, keeping a cursor:
-   ```bash
-   lanes wait --project ffft --since "$CURSOR" --timeout 3000s
-   ```
-   Each stdout line is one event and wakes the session. Save the last `id` as the new cursor (in a file or in context) and start the next `wait` with it.
-5. **Act on the event.** A few examples:
-   - `backlog_added`: triage it. Read `payload.text`, `Read` each `attachments[].local_path`, then move it to Spec (or ask a question), or leave it in Backlog with a status note.
-   - `lane_moved` to **Approved**: tell the card's session (`card.session_id`) to land the work.
-   - `lane_moved` back to **Building**: read the latest comment and send it back for changes.
-   - `answered`: forward the answer to the session that asked.
-   - `commented`: treat it as an instruction from Hari for that card.
+Each card past Backlog gets its own Claude Code session, which shepherds it all the way to Shipped (spawning subagents as it likes). Lanes can't start desktop Claude sessions itself: `claude://code/new?folder=…&q=…` only opens a pre-filled screen that waits for you to press Send. So one long-running **dispatcher** session starts them.
 
-   Log what you did with `lanes log <card> "…"`; that doesn't wake you, because it's actor=claude.
+**When a card asks for a session.** Lanes emits one `needs_session` event when either of these happens to a card with no session:
+- it's added to, or moved into, the project's session lane (default **Spec**; set it with `lanes project playbook ffft --session-lane Spec`), or any later lane before the last;
+- someone taps **Start session** on the card page (or runs `lanes card request-session <id>`).
+
+Imports never ask, so a backfill doesn't spawn a crowd of sessions. Each card asks once; if its `session_id` is cleared, it can ask again.
+
+**"+ Add"** has a lane choice:
+- **Backlog** captures it for later and wakes the orchestrator with `backlog_added`.
+- **Spec** creates the card there and asks for a session right away.
+
+**The playbook** says what each lane means and who moves the card on. It's the default table (see `lanes project playbook ffft`) unless a project sets its own markdown with `lanes project playbook ffft --file playbook.md`. It goes into every brief.
+
+### The dispatcher
+
+Instructions for the session that plays dispatcher (the orchestrator, or a small dedicated session in the project repo):
+
+1. Run under the Monitor tool, keeping a cursor:
+   ```bash
+   lanes wait --kind needs_session --since "$CURSOR" --timeout 3000s
+   ```
+2. For each event: `BRIEF=$(lanes card brief <card_id>)`, then start a new Code session in `payload.repo_path` (start_session with `cwd` set to that path, its own worktree, the brief as the prompt). Then detach it, so it shows up as its own top-level session under the project rather than nested under the dispatcher.
+3. Don't act on the card after that; its session owns it. Save the event `id` as the new cursor and go back to step 1.
+
+### The card's session
+
+Its brief tells it everything:
+- First it runs `lanes card claim <id>`, which records its `local_…` id (from `CLAUDE_CODE_HOST_SESSION_ID`) so **Open session** works.
+- It does the current lane's work.
+- It waits on its own card with `lanes wait --card <id> --since <cursor>` under Monitor, acting on each lane move, answer and comment.
+- It keeps the status note, links, branch and attachments current, and stops at Shipped.
+
+### The orchestrator, if you keep one
+
+It runs `lanes wait --project ffft` for project-wide human events. It mainly triages `backlog_added`: read `payload.text`, `Read` each `attachments[].local_path`, then move the card into Spec (which brings its session to life), ask a question, or leave it with a status note. Log what you did with `lanes log <card> "…"`; that doesn't wake anyone, because it's actor=claude.
 
 ## API (for scripts)
 
@@ -205,8 +225,12 @@ Every route is under `/api` and speaks JSON. Requests count as `actor=claude` un
 - `POST /cards/:id/comments` `{text}`
 - `POST /cards/:id/attachments` (multipart)
 - `GET /attachments/:id`
+- `GET /cards/:id/brief` (markdown)
+- `POST /cards/:id/claim` `{session}`
+- `POST /cards/:id/request-session`
+- `GET /projects/:key/playbook`
 - `POST /questions/:id/answer` `{answer}`
 - `POST /backlog`
 - `POST /import`
-- `GET /events?since=&project=&actor=human&timeout=<s, max 120>` (long-poll)
+- `GET /events?since=&project=&card=&kind=&actor=human&timeout=<s, max 120>` (long-poll)
 - `GET /stream` (SSE)

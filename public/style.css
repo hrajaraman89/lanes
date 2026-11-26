@@ -192,3 +192,14 @@ section.block > h3 { font-size: 12px; text-transform: uppercase; letter-spacing:
 .projlinks .pl { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 0; }
 .projlinks .pl a { background: var(--panel); border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px; text-decoration: none; color: var(--ink); }
 @media (min-width: 900px) { .projlinks { padding: 10px 16px 0; } }
+
+/* ---------- lane choice in + Add, session status ---------- */
+.seg { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.seg label { cursor: pointer; }
+.seg input { position: absolute; opacity: 0; pointer-events: none; }
+.seg span { display: flex; flex-direction: column; gap: 1px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); font-weight: 600; }
+.seg small { font-weight: 400; color: var(--muted); font-size: 12px; }
+.seg input:checked + span { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.seg input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+.pending { color: var(--muted); font-size: 13px; flex-basis: 100%; }
+.log .who.system { color: var(--muted); }
