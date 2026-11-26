@@ -28,6 +28,10 @@ const HELP = `lanes: read and write the Lanes board (server at ${BASE})
       Quick capture into Backlog (or another lane). Wakes \`lanes wait\` (kind backlog_added).
   lanes attach <card> <file> [file ...]
 
+  lanes testflight setup <project> --bundle-id com.example.app
+  lanes testflight status | poll | off <project>
+      Pull TestFlight feedback (screenshots + comments) and crash reports into Backlog.
+
   lanes import <file.json>          (also: lanes --import <file.json>)
       Projects + cards + links + questions. Idempotent on project id / card key.
 
@@ -340,6 +344,30 @@ switch (cmd) {
     }
     const out = await req("POST", `/api/cards/${card}/attachments`, form);
     for (const a of out) console.log(`attached ${a.filename} to #${card}  ${a.local_path}`);
+    break;
+  }
+
+  case "testflight": {
+    const { pos, flags } = parse(rest);
+    if (sub === "setup") {
+      const proj = pos[0] ?? die("usage: lanes testflight setup <project> --bundle-id com.example.app");
+      const bundle = str(flags["bundle-id"]) ?? die("--bundle-id is required");
+      await req("POST", `/api/projects/${encodeURIComponent(proj)}/testflight`, { bundle_id: bundle });
+      console.log(`TestFlight feedback for ${bundle} will flow into ${proj}'s Backlog. Run \`lanes testflight poll\` to check now.`);
+    } else if (sub === "off") {
+      const proj = pos[0] ?? die("usage: lanes testflight off <project>");
+      await req("POST", `/api/projects/${encodeURIComponent(proj)}/testflight`, { bundle_id: null });
+      console.log(`TestFlight import off for ${proj}`);
+    } else if (sub === "poll") {
+      for (const r of await req("POST", "/api/testflight/poll", {})) console.log(r.error ? `${r.project}: error: ${r.error}` : `${r.project}: ${r.created} new card(s)`);
+    } else if (sub === "status" || !sub) {
+      const s = await req("GET", "/api/testflight");
+      if (asJson) { console.log(JSON.stringify(s, null, 2)); break; }
+      console.log(s.credentials ? `credentials: key ${s.credentials.key_id} (${s.credentials.key_path})` : "credentials: missing (set LANES_ASC_ISSUER_ID and LANES_ASC_KEY_PATH)");
+      console.log(`polls every ${s.interval_min} min`);
+      for (const p of s.projects) console.log(`${p.project}: ${p.bundle_id}  imported ${p.imported ?? 0}  last poll ${p.last_poll_at ?? "never"}${p.last_error ? `  ERROR: ${p.last_error}` : ""}`);
+      if (!s.projects.length) console.log("no projects set up (lanes testflight setup <project> --bundle-id …)");
+    } else die("usage: lanes testflight setup|status|poll|off");
     break;
   }
 

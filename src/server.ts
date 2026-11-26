@@ -4,6 +4,7 @@ import * as store from "./db";
 import { renderMarkdown } from "./md";
 import { advertise } from "./mdns";
 import { cardBrief } from "./brief";
+import * as testflight from "./testflight";
 
 const PORT = Number(process.env.LANES_PORT ?? 4747);
 const HOST = process.env.LANES_HOST ?? "0.0.0.0";
@@ -188,6 +189,13 @@ async function api(req: Request, url: URL): Promise<Response> {
     });
   }
 
+  if (p === "/api/testflight" && m === "GET") return json(testflight.status());
+  if (p === "/api/testflight/poll" && m === "POST") return json(await testflight.pollAll());
+  if ((r = p.match(/^\/api\/projects\/([^/]+)\/testflight$/)) && m === "POST") {
+    const b = await body(req);
+    return json(testflight.configureProject(decodeURIComponent(r[1]), b.bundle_id || null));
+  }
+
   if (p === "/api/import" && m === "POST") return json(store.importData(await body(req)));
 
   if (p === "/api/render" && m === "POST") return json({ html: renderMarkdown((await body(req)).markdown ?? "") });
@@ -230,6 +238,7 @@ function lanIPs(): string[] {
 
 console.log(`Lanes running on port ${server.port}${TOKEN ? " (token required)" : " (no token: LAN only, never expose to the internet)"}`);
 console.log(`  local: http://localhost:${server.port}`);
+testflight.startPoller();
 const mdnsHost = HOST === "127.0.0.1" || HOST === "localhost" ? null : advertise(server.port!);
 if (mdnsHost) console.log(`  phone: http://${mdnsHost}:${server.port}`);
 for (const ip of lanIPs()) console.log(`  phone: http://${ip}:${server.port}`);

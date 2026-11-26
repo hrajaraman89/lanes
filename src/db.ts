@@ -397,7 +397,7 @@ export async function addAttachments(cardId: number, files: File[], actor: Actor
 
 // ---------- backlog capture ----------
 /** Quick capture: text (+ files) becomes a card in the project's Backlog lane and emits a human `backlog_added` event. */
-export async function addBacklog(input: { text: string; project?: string; source?: string; from?: string; files?: File[]; lane?: string }) {
+export async function addBacklog(input: { text: string; project?: string; source?: string; from?: string; files?: File[]; lane?: string; key?: string; title?: string }) {
   const text = (input.text ?? "").replace(/\r\n?/g, "\n").trim();
   const files = (input.files ?? []).filter((f) => f && typeof f !== "string" && f.size);
   if (!text && !files.length) throw new HttpError(400, "text or a file is required");
@@ -406,10 +406,10 @@ export async function addBacklog(input: { text: string; project?: string; source
   const backlogLane = p.lanes.find((l) => l.toLowerCase() === "backlog") ?? p.lanes[0];
   const lane = input.lane ? resolveLane(p, input.lane) : backlogLane;
   const firstLine = text.split("\n").find((l) => l.trim())?.trim() ?? "";
-  const title = firstLine ? (firstLine.length > 90 ? firstLine.slice(0, 87) + "…" : firstLine) : `Image${files.length > 1 ? "s" : ""} ${new Date().toLocaleString()}`;
+  const title = input.title ? input.title : firstLine ? (firstLine.length > 90 ? firstLine.slice(0, 87) + "…" : firstLine) : `Image${files.length > 1 ? "s" : ""} ${new Date().toLocaleString()}`;
   const source = ["ui", "email", "cli"].includes(input.source ?? "") ? input.source : input.source ? String(input.source).slice(0, 20) : "api";
   // Create quietly, attach, then emit a single backlog_added event so a waiter sees the files too.
-  const card = createCard({ project: p.key, title, lane, spec: text, source, source_from: input.from?.slice(0, 200) }, "human", null);
+  const card = createCard({ project: p.key, title, lane, spec: text, source, source_from: input.from?.slice(0, 200), key: input.key }, "human", null);
   const atts = await addAttachments(card.id, files, "human", true);
   addEvent(card.id, lane === backlogLane ? "backlog_added" : "created", "human", {
     title, lane, text, source, from: input.from ?? null,

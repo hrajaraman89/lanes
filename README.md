@@ -29,6 +29,9 @@ Data lives in `data/` (git-ignored): `data/lanes.db` and uploaded files under `d
 | `LANES_DB` | `./data/lanes.db` | Attachments go next to it |
 | `LANES_TOKEN` | unset | Optional shared token, see Security |
 | `LANES_DEFAULT_PROJECT` | oldest project | Where backlog items without a project go |
+| `LANES_ASC_ISSUER_ID`, `LANES_ASC_KEY_PATH`, `LANES_ASC_KEY_ID` | fastlane's `FASTLANE_API_*`, then `~/.appstoreconnect/private_keys` | App Store Connect API key for TestFlight import |
+| `LANES_TESTFLIGHT_INTERVAL_MIN` | `10` | How often to pull TestFlight feedback; `0` disables |
+| `LANES_TESTFLIGHT_BACKFILL_DAYS` | `7` | On first poll, how far back to import |
 | `LANES_MDNS_NAME` | `lanes` | Bonjour name to advertise (`lanes` → `lanes.local`); empty disables it |
 
 `bun run dev` restarts on file changes.
@@ -95,6 +98,9 @@ lanes log <card> "note"               # shows in the card's activity
 
 lanes import <file.json>              # also: lanes --import <file.json>
 
+lanes testflight setup <project> --bundle-id com.example.app
+lanes testflight status | poll | off <project>
+
 lanes wait [--project P] [--card ID] [--kind K[,K]] [--since EVENT_ID] [--timeout 3000s]
 ```
 
@@ -151,6 +157,26 @@ Event kinds and payloads:
 `--card ID` limits it to one card, which is what a card's own session runs. `--kind` limits it to those kinds from any actor, which is how the dispatcher hears `needs_session`.
 
 The cursor is the event id. Pass the largest `id` you printed as `--since` on the next run and nothing is ever skipped. Without `--since`, it pins the cursor to the server's latest event id when it first connects. If the server is down or restarts, `wait` retries with backoff (logging to stderr) and resumes from the same cursor.
+
+## TestFlight feedback → Backlog
+
+Screenshot feedback you send from TestFlight (screenshot, markup, comment) and crash reports testers submit go to Apple, so this works off Wi-Fi. Every 10 minutes the server pulls new ones from the App Store Connect API. Each becomes a Backlog card (`via testflight`) with these parts:
+- the comment as the title and note;
+- build, tester, device and OS details;
+- the screenshots, or the crash log as a `.crash` file, attached.
+
+Each card wakes `lanes wait` with `backlog_added`, the same as "+ Add". Cards are keyed by Apple's submission id (`tf-shot-…`, `tf-crash-…`), so polling never duplicates. The first poll imports the last 7 days.
+
+Setup:
+
+1. You need an App Store Connect API key with the Developer role or higher (Users and Access → Integrations → App Store Connect API). Put the `.p8` somewhere private, then put this in `~/dev/lanes/.env` (git-ignored; Bun loads it on start):
+   ```
+   LANES_ASC_ISSUER_ID=<Issuer ID shown above the keys list>
+   LANES_ASC_KEY_PATH=/Users/you/.appstoreconnect/private_keys/AuthKey_XXXXXXXXXX.p8
+   ```
+   Without these, it falls back to fastlane's `FASTLANE_API_ISSUER_ID` / `FASTLANE_API_KEY_PATH`. If neither is set, it uses the one key in `~/.appstoreconnect/private_keys`.
+2. `lanes testflight setup ffft --bundle-id com.hari.ffft`
+3. `lanes testflight poll` checks immediately. `lanes testflight status` shows the last poll and any error.
 
 ## Backlog API (for feeders like email-to-backlog)
 
