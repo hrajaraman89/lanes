@@ -254,6 +254,9 @@ export function updateCard(
         if (actor === "claude" && lane.toLowerCase() === "evidence") checkEvidenceGate(card, p, patch.status);
         db.query("UPDATE cards SET lane = ?, position = (SELECT COALESCE(MAX(position), 0) + 1 FROM cards) WHERE id = ?").run(lane, id);
         addEvent(id, "lane_moved", actor, { from: card.lane, to: lane, title: card.title });
+        // Hari's move makes the old status stale ("Move to Building to start", other cards' states): replace it with a
+        // neutral one right away. The card's agent overwrites it when it resumes.
+        if (actor === "human" && patch.status === undefined) patch.status = movedStatus(card, p, lane);
       }
     }
     for (const k of ["status", "session_id", "spec", "title", "branch", "position"] as const) {
@@ -301,8 +304,19 @@ function checkEvidenceGate(card: Card, p: Project, status?: string) {
   throw new HttpError(409,
     `card ${card.id} can't move to Evidence: no screenshot attached since it entered ${buildLaneOf(p) ?? "building"}. ` +
     `Capture the changed screen with a UI test that saves a PNG, run it with ./run_ui_test.sh, then \`lanes attach ${card.id} <png>\`. ` +
-    `A launch or home screen isn't evidence. If the change has nothing visible, move it with --status "No screenshot: <why>. <what the tests show>". ` +
+    `A launch or home screen isn't evidence. If the change has nothing visible, or the state can't be reached in the simulator even with a test-only launch-argument override, move it with --status "No screenshot: <why>. <what the tests show; what to check on device>". ` +
     `If you can't capture it, leave it in ${buildLaneOf(p) ?? "building"} with --status "Blocked: <why>".`);
+}
+
+// ---------- status on Hari's lane moves ----------
+const laneIdx = (p: Project, name: string) => p.lanes.findIndex((l) => l.toLowerCase() === name.toLowerCase());
+
+/** The status a human lane move leaves on the card until its agent writes a fresh one. */
+function movedStatus(card: Card, p: Project, to: string): string {
+  const auto = !!(p.meta as any).auto_agent?.enabled;
+  const agent = db.query("SELECT 1 FROM agents WHERE card_id = ? AND session_uuid IS NOT NULL LIMIT 1").get(card.id);
+  const resuming = auto && agent && !/^backlog$/i.test(to) && laneIdx(p, to) !== p.lanes.length - 1;
+  return `Moved to ${to} by Hari${resuming ? "; agent resuming." : "."}`;
 }
 
 // ---------- waiting on Hari ----------
