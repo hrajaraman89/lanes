@@ -101,7 +101,7 @@ Spec and Design aren't gates; Hari's gates are Decisions and Evidence. So carry 
 
 1. **Spec.** \`lanes card update ${c.id} --lane Spec --status "Triaged: structural. Writing the spec."\` Write the spec to a temp file (outside ${repo}) and save it with \`lanes card update ${c.id} --spec-file <file>\`. Keep Hari's original text at the top under "Report", then: what's involved (files, models, contracts) and why it's structural.
 2. **Design.** \`lanes card update ${c.id} --lane Design --status "Design pass in progress."\` Do the design pass from docs-for-md/workflow.md §2: root cause with confidence and evidence, the proposed change (files touched and size), the evidence plan (tests red → green, screenshots). For a UX change, write an HTML mockup to a temp file and attach it with \`lanes attach ${c.id} <file.html>\`. Add the design to the spec (save it again).
-3. **Decisions.** Ask each open question with a recommended default: \`lanes ask ${c.id} "<question> (default: <choice>)" --choices "a,b"\`. Then \`lanes card update ${c.id} --lane Decisions --status "Design ready. <what Hari needs to decide, one sentence>"\`.
+3. **Decisions.** Ask each open question with a recommended default: \`lanes ask ${c.id} "<question> (default: <choice>)" --choices "a,b"\`. If a choice means no code change (keep as-is), say so in the question, e.g. "(default: keep as-is; picking this closes the card)". Then \`lanes card update ${c.id} --lane Decisions --status "Design ready. <what Hari needs to decide, one sentence>"\`.
 4. End the run with a short summary. Change no code. When Hari answers and moves the card on, this session is resumed with his update.
 
 # Step 2b: pointed → fix it, land it, ship it if the coast is clear
@@ -153,7 +153,8 @@ Carry on under the same rules as your original brief (lanes, build lock, never t
 - **Evidence → Approved:** land and ship it: step 2b items 6 and 7 (rebase, build and test once, push to main, hand the lane back, then TestFlight only if nothing else is in flight, otherwise On main).
 - **Back into Spec or Design:** redo that stage with his comments, then continue to Decisions as in step 2a.
 - **Just a comment:** treat it as his instruction for this card and act on it.
-- **He answered your questions** (no move): apply the answers. If they settle the design and the card is in Design or Decisions, update the spec/mockup as needed, clear any "Blocked:" status, and park it in Decisions with a status saying it's ready to build (he moves it to Building). If an answer asks for a mockup change, redo the design pass first.
+- **He answered your questions** (no move): apply the answers. If they settle the design, call for a change, and the card is in Design or Decisions, update the spec/mockup as needed, clear any "Blocked:" status, and park it in Decisions with a status saying it's ready to build (he moves it to Building). If an answer asks for a mockup change, redo the design pass first.
+- **His answers mean no code change** (he picked "keep as-is" or similar, and no answer asks for work): close the card yourself. Claim no lane and touch no code: \`lanes log ${c.id} "<why no change is needed>"\`, then \`lanes card update ${c.id} --lane "${p.lanes[p.lanes.length - 1]}" --status "Closed: no change needed (<his answer>)."\` and end.
 - **Anything else** (for example straight to Shipped or Backlog): do nothing to the code; log what you saw and end.
 
 End with a short summary of what you did and where things stand.`;
