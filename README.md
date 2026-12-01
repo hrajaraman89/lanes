@@ -239,7 +239,7 @@ A resume waits if the card's previous run is still going. "Waiting on you" on th
 **Guardrails.** Every run gets a permission rule that denies file edits inside the project's repo path (the primary checkout other sessions share), and its brief says triage and design are read-only. All code changes happen in a claimed build lane. Runs launch fully detached (own session, parent re-homed to launchd), so nothing that stops Lanes can kill them.
 
 Mechanics:
-- **Limits:** at most 2 runs at once (`LANES_AGENT_MAX`), each capped at 4 h (`LANES_AGENT_MAX_HOURS`).
+- **Limits:** at most 2 runs at once (`LANES_AGENT_MAX`), each capped at 8 h (`LANES_AGENT_MAX_HOURS`).
 - **Restarts:** runs are detached processes, so they survive a Lanes restart. Lanes tracks them by pid and reads the outcome from the run's stream-json log (`data/agents/`).
 - **Login:** runs use the terminal `claude` login, which is separate from the desktop app's. If it has lapsed, queued cards wait and the card page says so. Fix it with `claude auth login`.
 - **Card page:** shows the run's state, final summary and live transcript, with Stop / Run again buttons. **Open in Claude** imports the run's terminal session into the desktop app (`claude://resume?session=<uuid>`).

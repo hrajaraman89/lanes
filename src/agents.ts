@@ -8,7 +8,7 @@ import * as store from "./db";
 import { agentBrief, resumePrompt } from "./brief";
 
 const MAX_RUNNING = Number(process.env.LANES_AGENT_MAX ?? 2);
-const MAX_HOURS = Number(process.env.LANES_AGENT_MAX_HOURS ?? 4);
+const MAX_HOURS = Number(process.env.LANES_AGENT_MAX_HOURS ?? 8);
 const CLAUDE = process.env.LANES_CLAUDE_BIN || Bun.which("claude") || join(process.env.HOME ?? "", ".local/bin/claude");
 const TOOLS = ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "Task", "TodoWrite", "WebFetch", "WebSearch"];
 const LOG_DIR = join(store.DATA_DIR, "agents");
