@@ -2,7 +2,7 @@
 // (`claude -p`) in the project's repo. The run triages the card (pointed fix vs structural) and, for a
 // pointed fix, does it end to end per the repo's workflow. Runs are detached child processes, so they
 // survive a Lanes restart; Lanes tracks them by pid and reads the outcome from their stream-json log.
-import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import * as store from "./db";
 import { agentBrief, resumePrompt } from "./brief";
@@ -12,6 +12,9 @@ const MAX_HOURS = Number(process.env.LANES_AGENT_MAX_HOURS ?? 8);
 const CLAUDE = process.env.LANES_CLAUDE_BIN || Bun.which("claude") || join(process.env.HOME ?? "", ".local/bin/claude");
 const TOOLS = ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "Task", "TodoWrite", "WebFetch", "WebSearch"];
 const LOG_DIR = join(store.DATA_DIR, "agents");
+// Build-lane claims (ffft's scripts/lane_claim.sh): <dir>/lane-<n>.claim/{owner,card,pid,since}.
+const CLAIM_DIR = process.env.LANES_CLAIM_DIR || join(process.env.HOME ?? "", ".ffft-lanes");
+const LANE_CHECK_MS = Number(process.env.LANES_LANE_CHECK_SEC ?? 30) * 1000;
 mkdirSync(LOG_DIR, { recursive: true });
 
 store.db.exec(`
@@ -214,6 +217,96 @@ function resultOf(log: string | null): { ok: boolean; text: string } | null {
 }
 
 function finish(a: Agent, state: string, summary: string) {
+  try { finishInner(a, state, summary); } finally { reapClaims(a.card_id); }
+}
+
+const hasLiveRun = (cardId: number) => !!store.db.query("SELECT 1 FROM agents WHERE card_id = ? AND state IN ('queued','running')").get(cardId);
+
+/** Card ids that hold a lane claim. */
+function claimedCards(): Set<string> {
+  const out = new Set<string>();
+  if (!existsSync(CLAIM_DIR)) return out;
+  for (const name of readdirSync(CLAIM_DIR)) {
+    if (!/^lane-\d+\.claim$/.test(name)) continue;
+    try { out.add(readFileSync(join(CLAIM_DIR, name, "card"), "utf8").trim()); } catch {}
+  }
+  return out;
+}
+
+/** A run ended (done, failed, stopped, timed out): drop its card's lane claims, unless the card has another run queued or running. */
+function reapClaims(cardId: number) {
+  if (hasLiveRun(cardId) || !existsSync(CLAIM_DIR)) return;
+  for (const name of readdirSync(CLAIM_DIR)) {
+    if (!/^lane-\d+\.claim$/.test(name)) continue;
+    const dir = join(CLAIM_DIR, name);
+    let card = "";
+    try { card = readFileSync(join(dir, "card"), "utf8").trim(); } catch { continue; }
+    if (card !== String(cardId)) continue;
+    rmSync(dir, { recursive: true, force: true });
+    console.log(`agents: released ${name} held by card #${cardId} (its run ended)`);
+    store.addCardEvent(cardId, "lane_released", "system", { lane: name.replace(/\.claim$/, ""), why: "the card's run ended without releasing it" });
+  }
+}
+
+/**
+ * Cards whose run ended with status "Waiting for lane": once lanes are READY (per the project's own
+ * scripts/lane_ready.sh), resume the oldest waiters, one per READY lane. Waiting uses no run slot.
+ */
+let lastLaneCheck = 0;
+let laneCheckBusy = false;
+async function wakeLaneWaiters() {
+  if (laneCheckBusy || Date.now() - lastLaneCheck < LANE_CHECK_MS) return;
+  const waiting = store.db.query(`
+    SELECT c.id, c.project_id, (SELECT MAX(COALESCE(a.ended_at, a.created_at)) FROM agents a WHERE a.card_id = c.id) AS since
+    FROM cards c
+    WHERE c.status LIKE 'Waiting for lane%'
+      AND EXISTS (SELECT 1 FROM agents a WHERE a.card_id = c.id)
+      AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.card_id = c.id AND a.state IN ('queued','running'))
+    ORDER BY since`).all() as { id: number; project_id: number; since: string }[];
+  if (!waiting.length) return;
+  lastLaneCheck = Date.now();
+  laneCheckBusy = true;
+  try {
+    const byProject = new Map<number, number[]>();
+    for (const w of waiting) byProject.set(w.project_id, [...(byProject.get(w.project_id) ?? []), w.id]);
+    for (const [pid, cards] of byProject) {
+      const p = store.getProject(pid);
+      const script = p?.repo_path ? join(p.repo_path, "scripts/lane_ready.sh") : "";
+      if (!p || !autoEnabled(p) || !existsSync(script)) continue;
+      // Cards with a queued or running run keep their claims; passing them means lane_ready.sh never calls back into us.
+      const active = (store.db.query("SELECT DISTINCT card_id FROM agents WHERE state IN ('queued','running')").all() as { card_id: number }[]).map((r) => r.card_id);
+      const proc = Bun.spawn(["/bin/bash", script], { cwd: p.repo_path!, env: { ...process.env, FFFT_LANE_ACTIVE_CARDS: active.join(" ") }, stdout: "pipe", stderr: "pipe" });
+      const timer = setTimeout(() => proc.kill(), 60_000);
+      const out = await new Response(proc.stdout).text();
+      await proc.exited;
+      clearTimeout(timer);
+      const ready = out.split("\n").filter((l) => /^lane-\d+: READY$/.test(l.trim())).map((l) => l.split(":")[0]);
+      // Runs already woken for a lane that haven't claimed one yet (queued, or started in the last 5 minutes).
+      const claimed = claimedCards();
+      const pending = (store.db.query(`SELECT a.card_id FROM agents a JOIN cards c ON c.id = a.card_id
+        WHERE a.reason = 'lane free' AND c.project_id = ?
+          AND (a.state = 'queued' OR (a.state = 'running' AND a.started_at > ?))`).all(pid, new Date(Date.now() - 5 * 60_000).toISOString()) as { card_id: number }[])
+        .filter((r) => !claimed.has(String(r.card_id))).length;
+      const slots = Math.max(0, ready.length - pending);
+      for (const cardId of cards.slice(0, slots)) {
+        if (hasLiveRun(cardId)) continue;
+        const what = `a build lane is free (${ready.join(", ")} READY just now). Claim one with lane_claim.sh and carry on; if someone beat you to it, set "Waiting for lane" again and end.`;
+        const last = store.db.query("SELECT * FROM agents WHERE card_id = ? AND session_uuid IS NOT NULL ORDER BY id DESC LIMIT 1").get(cardId) as Agent | null;
+        if (last?.session_uuid)
+          store.db.query("INSERT INTO agents (card_id, reason, resume_uuid, prompt) VALUES (?, 'lane free', ?, ?)").run(cardId, last.session_uuid, resumePrompt(cardId, what));
+        else store.db.query("INSERT INTO agents (card_id, reason) VALUES (?, 'lane free')").run(cardId);
+        store.addCardEvent(cardId, "agent_queued", "system", { reason: "lane free", what });
+      }
+      if (slots) queueMicrotask(tick);
+    }
+  } catch (e) {
+    console.error("agents lane check failed:", e);
+  } finally {
+    laneCheckBusy = false;
+  }
+}
+
+function finishInner(a: Agent, state: string, summary: string) {
   store.db.query("UPDATE agents SET state = ?, summary = ?, ended_at = ? WHERE id = ?").run(state, summary.slice(0, 4000), new Date().toISOString(), a.id);
   if (!store.getCard(a.card_id)) return;
   store.addCardEvent(a.card_id, "agent_finished", "system", { agent_id: a.id, state, summary: summary.slice(0, 6000) });
@@ -271,9 +364,12 @@ export function tick() {
       const r = resultOf(a.log_path);
       finish(a, r?.ok ? "done" : "failed", r?.text || "The run ended without a result (see its log).");
     }
-    // 2. Start queued runs up to the limit.
+    // 2. Resume cards waiting for a build lane once one is READY (async; queues runs for step 3 on a later tick).
+    void wakeLaneWaiters();
+    // 3. Start queued runs up to the limit.
     let running = (store.db.query("SELECT COUNT(*) AS n FROM agents WHERE state = 'running'").get() as any).n as number;
-    const queued = store.db.query("SELECT * FROM agents WHERE state = 'queued' ORDER BY id").all() as Agent[];
+    // A card resumed because a lane just freed up goes first, while the lane is still free.
+    const queued = store.db.query("SELECT * FROM agents WHERE state = 'queued' ORDER BY (reason = 'lane free') DESC, id").all() as Agent[];
     if (queued.length && !authOk()) return;
     for (const a of queued) {
       if (running >= MAX_RUNNING) break;
