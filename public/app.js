@@ -150,11 +150,17 @@ function setLane(lane, scroll = true) {
   if (scroll) $(`#lanepicker button[data-lane="${CSS.escape(lane)}"]`)?.scrollIntoView({ inline: "center", block: "nearest", behavior: "smooth" });
 }
 
+// "Waiting on you" badge on a card tile: open questions and mockups to approve (never a lane).
+function qBadge(c) {
+  const qs = (c.open_questions || 0) - (c.open_mockups || 0);
+  return `${qs > 0 ? `<span class="badge">${qs} question${qs > 1 ? "s" : ""}</span>` : ""}${c.open_mockups ? `<span class="badge">mockup</span>` : ""}`;
+}
+
 function cardHTML(c) {
   return `<a class="card" href="#/${encodeURIComponent(state.project.key)}/${c.id}" draggable="true" data-id="${c.id}">
-    <div class="t"><span>${esc(c.title)}</span>${c.open_questions ? `<span class="badge">${c.open_questions} question${c.open_questions > 1 ? "s" : ""}</span>` : ""}</div>
+    <div class="t"><span>${esc(c.title)}</span>${qBadge(c)}</div>
     ${c.status ? `<div class="status">${esc(c.status)}</div>` : ""}
-    <div class="meta"><span class="chip">${esc(c.lane)}</span><span>#${c.id}</span>${c.agent_state === "running" || c.agent_state === "queued" ? `<span class="chip agent">agent ${c.agent_state}</span>` : ""}${c.attachment_count ? `<span class="chip">${c.attachment_count} file${c.attachment_count > 1 ? "s" : ""}</span>` : ""}${c.source && c.source !== "import" ? `<span>via ${esc(c.source)}</span>` : ""}<span>${ago(c.updated_at)}</span></div>
+    <div class="meta"><span class="chip">${esc(c.lane)}</span><span>#${c.id}</span>${c.approved_at && c.lane === "Review" ? `<span class="chip agent">approved</span>` : ""}${c.agent_state === "running" || c.agent_state === "queued" ? `<span class="chip agent">agent ${c.agent_state}</span>` : ""}${c.attachment_count ? `<span class="chip">${c.attachment_count} file${c.attachment_count > 1 ? "s" : ""}</span>` : ""}${c.source && c.source !== "import" ? `<span>via ${esc(c.source)}</span>` : ""}<span>${ago(c.updated_at)}</span></div>
   </a>`;
 }
 
@@ -165,7 +171,7 @@ function renderBoard() {
     picker.innerHTML = "";
     board.innerHTML = `<div class="welcome"><h2>No projects yet</h2>
       <p>Create a card from a Claude session and its project appears here:</p>
-      <p><code>lanes card create --project ffft --title "First card" --lane Spec</code></p></div>`;
+      <p><code>lanes card create --project ffft --title "First card"</code></p></div>`;
     return;
   }
   const lanes = state.project.lanes;
@@ -247,35 +253,36 @@ async function loadCard() {
   openSheet();
 }
 
-// The top-of-card panel for a card that's waiting on Hari: why, what to look at, latest update, the decision.
+// The top-of-card panel for a card that's waiting on Hari: why, what to look at, latest update, his buttons.
 function yourMove(c) {
   if (!c.waiting?.length) return "";
   const lane = c.lane.toLowerCase();
-  const i = c.lanes.indexOf(c.lane);
-  const next = c.lanes[i + 1];
-  const keyword = { evidence: "evidence", decisions: "decision", design: "design", spec: "spec" }[lane] || lane;
-  const relevant = [...c.links].reverse().filter((l) => l.label.toLowerCase().includes(keyword));
-  // In Evidence, only screenshots from this build: the bug report's own screenshot isn't evidence.
-  const since = lane === "evidence" && c.evidence_since ? c.evidence_since : "";
+  const review = lane === "review";
+  const keyword = review ? "evidence" : lane;
+  const relevant = [...c.links].reverse().filter((l) => l.label.toLowerCase().includes(keyword) || (review && l.label.toLowerCase().includes("review")));
+  // In Review, only screenshots from this build: the bug report's own screenshot isn't evidence.
+  const since = review && c.evidence_since ? c.evidence_since : "";
   const images = c.attachments.filter((a) => a.mime.startsWith("image/") && a.created_at >= since).slice(-4);
   // Mockups, reports and other files Claude attached (newest first): the thing to review.
   const docs = c.attachments.filter((a) => !a.mime.startsWith("image/")).reverse();
   const latest = c.events.find((e) => e.actor !== "human" && (e.kind === "commented" || (e.kind === "updated" && e.payload.status)));
   const latestText = latest ? (latest.kind === "commented" ? latest.payload.text : latest.payload.status) : c.status;
   const latestHTML = (latest ? (latest.kind === "commented" ? latest.payload.text_html : latest.payload.status_html) : c.status_html) || esc(latestText || "");
-  const evidence = lane === "evidence";
-  const back = c.lanes.find((l) => l.toLowerCase() === "building") || c.lanes[i - 1];
+  const mockups = c.questions.filter((q) => !q.answer && q.kind === "mockup");
+  const others = c.questions.filter((q) => !q.answer && q.kind !== "mockup");
   return `<section class="yourmove">
     <div class="ym-head">Your move <span class="ym-why">${c.waiting.map(esc).join(" · ")}</span></div>
     ${relevant.length ? `<div class="ym-links">${relevant.map((l, k) => `<a class="btn ${k === 0 ? "primary" : ""}" href="${esc(l.url)}" target="_blank" rel="noopener">Open ${esc(l.label)} ↗</a>`).join("")}</div>` : ""}
     ${docs.length ? `<div class="ym-links">${docs.map((a, k) => `<a class="btn ${k === 0 && !relevant.length ? "primary" : ""}" href="${fileURL(a)}" target="_blank" rel="noopener">${/html/.test(a.mime) ? "Open mockup" : "Open"} · ${esc(a.filename)} ↗</a>`).join("")}</div>` : ""}
     ${images.length ? `<div class="ym-shots">${images.map((a) => `<a href="${fileURL(a)}" target="_blank" rel="noopener"><img src="${fileURL(a)}" alt="${esc(a.filename)}" loading="lazy"></a>`).join("")}</div>` : ""}
     ${latestText ? `<div class="ym-latest"><span class="ym-label">Latest${latest ? ` · ${ago(latest.created_at)}` : ""}</span><div class="md">${latestHTML}</div></div>` : ""}
-    ${c.questions.some((q) => !q.answer) ? `<div class="ym-note">Answer the open questions below.</div>` : ""}
+    ${mockups.map((q) => `<div class="ym-note">${esc(q.text)}</div><div class="ym-actions">
+        <button class="btn primary" data-mockup-approve="${q.id}">Approve mockup</button>
+        <button class="btn" data-mockup-rework="${q.id}">Rework…</button></div>`).join("")}
+    ${others.length ? `<div class="ym-note">Answer the open questions below. Unanswered ones take their default after ${c.question_default_hours ?? 12} h.</div>` : ""}
     <div class="ym-actions">
-      ${evidence && next ? `<button class="btn primary" data-move="${esc(next)}">Approve → ${esc(next)}</button>
-        <button class="btn" data-sendback="${esc(back)}">Send back → ${esc(back)}</button>`
-        : next && !/blocked/.test(c.waiting.join(" ")) ? `<button class="btn primary" data-move="${esc(next)}">Move to ${esc(next)} →</button>` : ""}
+      ${review && !c.approved_at ? `<button class="btn primary" data-approve>Approve</button><button class="btn" data-rework>Rework…</button>` : ""}
+      ${lane === "backlog" && c.lanes.includes("Ready") ? `<button class="btn primary" data-move="Ready">Move to Ready → build it</button>` : ""}
     </div>
   </section>`;
 }
@@ -309,7 +316,7 @@ async function loadAgentLog() {
 setInterval(() => { if (state.showLog && !document.hidden) loadAgentLog(); }, 5000);
 
 function sessionLaneOf(p) {
-  const want = (p?.session_lane || "Spec").toLowerCase();
+  const want = (p?.session_lane || "Ready").toLowerCase();
   return p?.lanes.find((l) => l.toLowerCase() === want) || p?.lanes[1];
 }
 
@@ -339,11 +346,14 @@ const KIND_TEXT = {
   created: (p) => `created in ${esc(p.lane)}`,
   lane_moved: (p) => `moved ${esc(p.from)} → <b>${esc(p.to)}</b>`,
   answered: (p) => `answered “${esc(p.question)}”: <span class="txt">${esc(p.answer)}</span>`,
+  approved: () => `<b>approved</b> the evidence`,
+  rework: (p) => `asked for <b>rework</b>:<span class="txt">${esc(p.text)}</span>`,
+  migrated: (p) => `moved to the five-lane board: ${esc(p.from)} → <b>${esc(p.to)}</b>`,
   asked: (p) => p.text_html ? `asked:<div class="txt md">${p.text_html}</div>` : `asked: <span class="txt">${esc(p.text)}</span>`,
   commented: (p) => p.text_html ? `<div class="txt md">${p.text_html}</div>` : `<span class="txt">${esc(p.text)}</span>`,
   backlog_added: (p) => `added to Backlog${p.source ? ` via ${esc(p.source)}` : ""}${p.attachments?.length ? ` with ${p.attachments.length} file${p.attachments.length > 1 ? "s" : ""}` : ""}`,
   needs_session: (p) => `requested a Claude session for this card${p.reason === "requested" ? "" : ` (entered ${esc(p.lane)})`}`,
-  agent_queued: (p) => `queued the triage agent${p.reason === "manual" ? " (run by hand)" : ""}`,
+  agent_queued: (p) => p.what ? `queued the agent: ${esc(p.what)}` : `queued the agent${p.reason === "manual" ? " (run by hand)" : ""}`,
   agent_started: (p) => `agent started (session <span class="session">${esc(p.session)}</span>)`,
   agent_finished: (p) => `agent ${esc(p.state)}${p.summary_html ? `:<div class="txt md">${p.summary_html}</div>` : p.summary ? `: <span class="txt">${esc(p.summary)}</span>` : ""}`,
   claimed: (p) => `session <span class="session">${esc(p.session_id)}</span> took this card`,
@@ -360,13 +370,13 @@ function renderDetail() {
   document.querySelectorAll("#detail textarea[name]").forEach((t) => (drafts[t.name] = t.value));
   const focused = document.activeElement?.name;
 
-  const open = c.questions.filter((q) => !q.answer);
+  const open = c.questions.filter((q) => !q.answer && q.kind !== "mockup");
   const answered = c.questions.filter((q) => q.answer);
-  const i = c.lanes.indexOf(c.lane);
-  const next = c.lanes[i + 1];
+  // Hari's only lane move is Backlog → Ready; everything after that is the agent's (or his buttons).
+  const next = c.lane === "Backlog" && c.lanes.includes("Ready") ? "Ready" : null;
   const qHTML = (q) => `<div class="q ${q.answer ? "" : "open"}">
       <div class="qt">${esc(q.text)}</div>
-      <div class="who">Q${q.id} · ${esc(q.asked_by)} · ${ago(q.created_at)}</div>
+      <div class="who">Q${q.id} · ${esc(q.asked_by)} · ${ago(q.created_at)}${q.kind === "mockup" ? " · mockup" : ""}${!q.answer && q.default_answer ? ` · default: ${esc(q.default_answer)} (applied after ${c.question_default_hours ?? 12} h)` : ""}${q.answer && q.answered_by === "system" ? " · default applied by Lanes" : ""}</div>
       ${q.answer
         ? `<div class="ans">${esc(q.answer)}</div><div class="who">answered ${ago(q.answered_at)}</div>`
         : `${q.choices ? `<div class="choices">${q.choices.map((ch) => `<button type="button" class="btn" data-choice="${q.id}" data-value="${esc(ch)}">${esc(ch)}</button>`).join("")}</div>` : ""}
@@ -431,7 +441,7 @@ function openCapture() {
       <select name="project" aria-label="Project">${state.projects.map((p) => `<option value="${esc(p.key)}" ${p.key === state.project?.key ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select>
       <div class="seg" role="radiogroup" aria-label="Lane">
         <label><input type="radio" name="lane" value="backlog" checked><span>Backlog<small>capture for later</small></span></label>
-        <label><input type="radio" name="lane" value="session"><span>${esc(sessionLaneOf(state.project) || "Spec")}<small>start a session now</small></span></label>
+        <label><input type="radio" name="lane" value="session"><span>${esc(sessionLaneOf(state.project) || "Ready")}<small>build it now</small></span></label>
       </div>
       <textarea name="text" rows="5" placeholder="What's the idea, bug or ask? First line becomes the title." autofocus></textarea>
       <div class="thumbs" id="thumbs"></div>
@@ -565,14 +575,31 @@ $("#sheet").addEventListener("click", async (e) => {
     if (box) box.value = on ? ch.dataset.value : "";
     return;
   }
-  const sb = t.closest("[data-sendback]");
-  if (sb) {
-    const box = $("#detail textarea[name=comment]");
-    const note = box?.value.trim();
-    if (!note) { box?.focus(); box?.scrollIntoView({ block: "center", behavior: "smooth" }); toast("Say what to change, then tap Send back again"); return; }
-    await api("POST", `/api/cards/${state.card.id}/comments`, { text: note });
-    box.value = "";
-    return moveCard(state.card.id, sb.dataset.sendback);
+  if (t.closest("[data-approve]")) {
+    await api("POST", `/api/cards/${state.card.id}/approve`, {});
+    toast("Approved; the agent lands it");
+    return refresh(state.card.id);
+  }
+  if (t.closest("[data-rework]")) {
+    const note = (prompt("Rework: what should change?") || "").trim();
+    if (!note) return toast("Rework needs a comment");
+    await api("POST", `/api/cards/${state.card.id}/rework`, { comment: note });
+    toast("Sent back to Building");
+    return refresh(state.card.id);
+  }
+  const ma = t.closest("[data-mockup-approve]");
+  if (ma) {
+    await api("POST", `/api/questions/${ma.dataset.mockupApprove}/answer`, { answer: "Approve" });
+    toast("Mockup approved");
+    return refresh(state.card.id);
+  }
+  const mr = t.closest("[data-mockup-rework]");
+  if (mr) {
+    const note = (prompt("Mockup rework: what should change?") || "").trim();
+    if (!note) return toast("Rework needs a comment");
+    await api("POST", `/api/questions/${mr.dataset.mockupRework}/answer`, { answer: `Rework: ${note}` });
+    toast("Sent the mockup back");
+    return refresh(state.card.id);
   }
   if (t.closest("[data-agent-log]")) { state.showLog = !state.showLog; return renderDetail(); }
   if (t.closest("[data-agent-start]")) { await api("POST", `/api/cards/${state.card.id}/agent`, {}); toast("Agent queued"); return refresh(state.card.id); }

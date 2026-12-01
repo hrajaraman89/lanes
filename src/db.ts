@@ -2,7 +2,10 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
 
-export const DEFAULT_LANES = ["Backlog", "Spec", "Design", "Decisions", "Building", "Evidence", "Approved", "Shipped"];
+export const DEFAULT_LANES = ["Backlog", "Ready", "Building", "Review", "Shipped"];
+
+/** Hours an open question waits before Lanes answers it with its default (LANES_QUESTION_DEFAULT_HOURS, default 12). */
+export const QUESTION_DEFAULT_HOURS = Number(process.env.LANES_QUESTION_DEFAULT_HOURS ?? 12);
 
 export type Actor = "human" | "claude" | "system";
 
@@ -100,7 +103,11 @@ addColumn("cards", "source", "TEXT");                 // ui | email | cli | impo
 addColumn("cards", "source_from", "TEXT");
 addColumn("cards", "session_requested_at", "TEXT"); // set when a needs_session event was emitted
 addColumn("projects", "playbook", "TEXT");           // markdown: what each lane means; null = default
-addColumn("projects", "session_lane", "TEXT");       // lane where a card gets its own session; null = "Spec"
+addColumn("projects", "session_lane", "TEXT");       // lane where a card gets its own session; null = "Ready"
+addColumn("cards", "approved_at", "TEXT");           // set when Hari taps Approve on a card in Review
+addColumn("questions", "kind", "TEXT NOT NULL DEFAULT 'question'"); // question | mockup
+addColumn("questions", "default_answer", "TEXT");    // applied by Lanes after QUESTION_DEFAULT_HOURS
+addColumn("questions", "answered_by", "TEXT");       // human | system (default applied) | claude
 db.exec(`
 UPDATE projects SET key = name WHERE key IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_key ON projects(key);
@@ -156,11 +163,12 @@ export type Card = {
   id: number; project_id: number; project: string; project_key: string; key: string | null; title: string; spec: string;
   lane: string; session_id: string | null; status: string; branch: string | null; source: string | null;
   source_from: string | null; session_requested_at: string | null; position: number; created_at: string; updated_at: string;
-  open_questions: number; attachment_count: number;
+  approved_at: string | null; open_questions: number; open_mockups: number; attachment_count: number;
 };
 const CARD_SELECT = `
   SELECT c.*, p.name AS project, p.key AS project_key,
     (SELECT COUNT(*) FROM questions q WHERE q.card_id = c.id AND q.answer IS NULL) AS open_questions,
+    (SELECT COUNT(*) FROM questions q WHERE q.card_id = c.id AND q.answer IS NULL AND q.kind = 'mockup') AS open_mockups,
     (SELECT COUNT(*) FROM attachments a WHERE a.card_id = c.id) AS attachment_count,
     (SELECT state FROM agents g WHERE g.card_id = c.id ORDER BY g.id DESC LIMIT 1) AS agent_state
   FROM cards c JOIN projects p ON p.id = c.project_id`;
@@ -195,12 +203,21 @@ export function getCardFull(id: number) {
     .map(rowToEvent);
   const attachments = listAttachments(id);
   const project = getProject(card.project_id)!;
-  return { ...card, lanes: project.lanes, repo_path: project.repo_path, links, questions, attachments, events, waiting: waitingReasons(card, project), evidence_since: evidenceSince(id, project) };
+  return { ...card, lanes: project.lanes, repo_path: project.repo_path, links, questions, attachments, events, waiting: waitingReasons(card, project), evidence_since: evidenceSince(id, project), question_default_hours: QUESTION_DEFAULT_HOURS };
 }
 
+/** Old lane names that still resolve, so runs started before the five-lane board keep working. */
+const LEGACY_LANES: Record<string, string> = { evidence: "Review", "on main": "Shipped" };
+
 function resolveLane(p: Project, lane: string): string {
-  const hit = p.lanes.find((l) => l.toLowerCase() === lane.toLowerCase());
-  if (!hit) throw new HttpError(400, `unknown lane "${lane}" for project ${p.name}; lanes: ${p.lanes.join(", ")}`);
+  const hit = p.lanes.find((l) => l.toLowerCase() === lane.toLowerCase())
+    ?? p.lanes.find((l) => l === LEGACY_LANES[lane.toLowerCase()]);
+  if (!hit) {
+    const gone = /^(spec|design|decisions|approved)$/i.test(lane)
+      ? ` ${lane} is gone: the board is now ${p.lanes.join(" → ")}. Hari's only move is Backlog → Ready; you work in Building and hand off in Review.`
+      : "";
+    throw new HttpError(400, `unknown lane "${lane}" for project ${p.name}; lanes: ${p.lanes.join(", ")}.${gone}`);
+  }
   return hit;
 }
 
@@ -217,6 +234,8 @@ export function createCard(input: NewCard, actor: Actor, eventKind: string | nul
   if (!input.project || !input.title) throw new HttpError(400, "project and title are required");
   const p = getProject(input.project) ?? upsertProject(input.project);
   const lane = resolveLane(p, input.lane ?? p.lanes[0]);
+  if (actor === "claude" && input.source !== "import" && isLane(p, lane, "Ready"))
+    throw new HttpError(403, `Only Hari puts cards in Ready. Create card in ${p.lanes[0]} (or Building, for work Hari asked for in chat) instead.`);
   return db.transaction(() => {
     const r: any = db
       .query(
@@ -251,8 +270,11 @@ export function updateCard(
     if (patch.lane !== undefined) {
       const lane = resolveLane(p, patch.lane);
       if (lane !== card.lane) {
-        if (actor === "claude" && lane.toLowerCase() === "evidence") checkEvidenceGate(card, p, patch.status);
+        if (actor === "claude") checkGates(card, p, lane, patch.status);
+        if (actor === "claude" && isLane(p, lane, REVIEW)) checkEvidenceGate(card, p, patch.status);
         db.query("UPDATE cards SET lane = ?, position = (SELECT COALESCE(MAX(position), 0) + 1 FROM cards) WHERE id = ?").run(lane, id);
+        // Hari's Approve covers the build he reviewed: going back before Review clears it.
+        if (laneIdx(p, REVIEW) >= 0 && laneIdx(p, lane) < laneIdx(p, REVIEW)) db.query("UPDATE cards SET approved_at = NULL WHERE id = ?").run(id);
         addEvent(id, "lane_moved", actor, { from: card.lane, to: lane, title: card.title });
         // Hari's move makes the old status stale ("Move to Building to start", other cards' states): replace it with a
         // neutral one right away. The card's agent overwrites it when it resumes.
@@ -275,10 +297,15 @@ export function updateCard(
   })();
 }
 
-// ---------- the Evidence gate ----------
-/** The lane a card is built in before Evidence: "Building" by name, else the lane just before Evidence. */
+// ---------- lane names ----------
+const REVIEW = "Review";
+const laneIdx = (p: Project, name: string) => p.lanes.findIndex((l) => l.toLowerCase() === name.toLowerCase());
+const isLane = (p: Project, lane: string, name: string) => lane.toLowerCase() === name.toLowerCase() && laneIdx(p, name) >= 0;
+
+// ---------- the evidence gate (moving into Review) ----------
+/** The lane a card is built in before Review: "Building" by name, else the lane just before Review. */
 function buildLaneOf(p: Project): string | undefined {
-  const i = p.lanes.findIndex((l) => l.toLowerCase() === "evidence");
+  const i = laneIdx(p, REVIEW);
   return p.lanes.find((l) => l.toLowerCase() === "building") ?? (i > 0 ? p.lanes[i - 1] : undefined);
 }
 
@@ -292,7 +319,7 @@ export function evidenceSince(cardId: number, p: Project): string | null {
 }
 
 /**
- * An agent may move a card into Evidence only with a screenshot attached during this build, or with a status
+ * An agent may move a card into Review only with a screenshot attached during this build, or with a status
  * that starts "No screenshot:" and says why (a change with nothing visible to show). Hari's moves aren't gated.
  */
 function checkEvidenceGate(card: Card, p: Project, status?: string) {
@@ -302,39 +329,108 @@ function checkEvidenceGate(card: Card, p: Project, status?: string) {
   const shot = db.query("SELECT 1 FROM attachments WHERE card_id = ? AND mime LIKE 'image/%' AND created_at >= ? LIMIT 1").get(card.id, since);
   if (shot) return;
   throw new HttpError(409,
-    `card ${card.id} can't move to Evidence: no screenshot attached since it entered ${buildLaneOf(p) ?? "building"}. ` +
+    `card ${card.id} can't move to ${REVIEW}: no screenshot attached since it entered ${buildLaneOf(p) ?? "building"}. ` +
     `Capture the changed screen with a UI test that saves a PNG, run it with ./run_ui_test.sh, then \`lanes attach ${card.id} <png>\`. ` +
     `A launch or home screen isn't evidence. If the change has nothing visible, or the state can't be reached in the simulator even with a test-only launch-argument override, move it with --status "No screenshot: <why>. <what the tests show; what to check on device>". ` +
     `If you can't capture it, leave it in ${buildLaneOf(p) ?? "building"} with --status "Blocked: <why>".`);
 }
 
-// ---------- status on Hari's lane moves ----------
-const laneIdx = (p: Project, name: string) => p.lanes.findIndex((l) => l.toLowerCase() === name.toLowerCase());
+// ---------- Hari's gates (enforced for actor=claude) ----------
+/**
+ * Backlog → Ready is Hari's only lane move; Review's exit is his Approve button. For actor=claude:
+ * - never into Ready, and never out of Backlog except a no-change close;
+ * - Review → Shipped only after Hari tapped Approve;
+ * - nothing reaches Shipped without passing Review, except a no-change close ("Closed: …" status) from
+ *   Backlog, Ready or Building.
+ * Moving back (Review → Building) is always fine. Projects without these lane names aren't gated.
+ */
+function checkGates(card: Card, p: Project, to: string, status?: string) {
+  const from = card.lane;
+  const last = p.lanes[p.lanes.length - 1];
+  const r = laneIdx(p, REVIEW);
+  const s = (status ?? card.status ?? "").trim();
+  const noChangeClose = to === last && /^closed:/i.test(s);
+  if (isLane(p, to, "Ready"))
+    throw new HttpError(403, `${from} → Ready is Hari's move, the only one he makes. Leave card ${card.id} in ${from} and stop.`);
+  if (isLane(p, from, "Backlog") && !noChangeClose)
+    throw new HttpError(403, `Backlog → ${to}: a card leaves Backlog only when Hari moves it to Ready. Triage it, leave it in Backlog and stop.` +
+      (to === last ? ` (A no-change close may go to ${last} with --status "Closed: no change needed (<why>).")` : ""));
+  if (r < 0 || to !== last) return;
+  if (from === p.lanes[r]) {
+    if (!card.approved_at)
+      throw new HttpError(403, `${REVIEW} → ${to} needs Hari's Approve; leave card ${card.id} in ${REVIEW} and stop.`);
+    return;
+  }
+  if (laneIdx(p, from) < r) {
+    if (noChangeClose) return;
+    throw new HttpError(403, `${from} → ${to} skips ${REVIEW}. Every code change, test-only included, goes to ${REVIEW} with its evidence and waits for Hari's Approve. ` +
+      `Only a card closed with no change at all may go straight to ${to}: --status "Closed: no change needed (<why>)."`);
+  }
+}
 
+// ---------- status on Hari's lane moves ----------
 /** The status a human lane move leaves on the card until its agent writes a fresh one. */
 function movedStatus(card: Card, p: Project, to: string): string {
   const auto = !!(p.meta as any).auto_agent?.enabled;
+  if (auto && isLane(p, to, "Ready")) return "Moved to Ready by Hari; agent starting.";
   const agent = db.query("SELECT 1 FROM agents WHERE card_id = ? AND session_uuid IS NOT NULL LIMIT 1").get(card.id);
   const resuming = auto && agent && !/^backlog$/i.test(to) && laneIdx(p, to) !== p.lanes.length - 1;
   return `Moved to ${to} by Hari${resuming ? "; agent resuming." : "."}`;
 }
 
-// ---------- waiting on Hari ----------
-/** Lanes whose exit is Hari's move (per the default playbook). Projects can override with meta.human_lanes. */
-const DEFAULT_HUMAN_LANES = ["Decisions", "Evidence"];
+// ---------- Hari's buttons on a card in Review ----------
+function reviewCard(id: number) {
+  const card = getCard(id);
+  if (!card) throw new HttpError(404, `card ${id} not found`);
+  const p = getProject(card.project_id)!;
+  if (!isLane(p, card.lane, REVIEW)) throw new HttpError(409, `card ${id} is in ${card.lane}, not ${REVIEW}`);
+  return { card, p };
+}
 
+/** Approve: the agent lands it, ships or parks it, and moves it to Shipped itself. */
+export function approveCard(id: number, actor: Actor) {
+  const { card } = reviewCard(id);
+  if (card.approved_at) return card;
+  db.transaction(() => {
+    db.query("UPDATE cards SET approved_at = ?, status = ?, updated_at = ? WHERE id = ?").run(now(), "Approved by Hari; landing it.", now(), id);
+    addEvent(id, "approved", actor, { title: card.title });
+  })();
+  return getCard(id)!;
+}
+
+/** Rework: back to the build lane with Hari's comment; the agent reworks it and returns it to Review. */
+export function reworkCard(id: number, text: string, actor: Actor) {
+  const { card, p } = reviewCard(id);
+  if (!text.trim()) throw new HttpError(400, "Rework needs a comment: say what to change");
+  const build = buildLaneOf(p) ?? p.lanes[laneIdx(p, REVIEW) - 1];
+  db.transaction(() => {
+    db.query("UPDATE cards SET lane = ?, approved_at = NULL, status = ?, position = (SELECT COALESCE(MAX(position), 0) + 1 FROM cards), updated_at = ? WHERE id = ?")
+      .run(build, "Rework requested by Hari; agent resuming.", now(), id);
+    // The move is recorded as system (it isn't a lane move Hari made); the rework event is his and wakes waiters.
+    addEvent(id, "lane_moved", "system", { from: card.lane, to: build, title: card.title, via: "rework" });
+    addEvent(id, "rework", actor, { text, from: card.lane, to: build, title: card.title });
+  })();
+  return getCard(id)!;
+}
+
+// ---------- waiting on Hari ----------
 /** Why a card is waiting on Hari (empty = it isn't). */
 export function waitingReasons(c: Card & { agent_state?: string | null }, p: Project): string[] {
-  const human = ((p.meta as any).human_lanes as string[] | undefined) ?? DEFAULT_HUMAN_LANES;
   const reasons: string[] = [];
-  if (c.open_questions) reasons.push(`${c.open_questions} question${c.open_questions > 1 ? "s" : ""}`);
+  const qs = c.open_questions - (c.open_mockups ?? 0);
+  if (qs > 0) reasons.push(`${qs} question${qs > 1 ? "s" : ""}`);
+  if (c.open_mockups) reasons.push("approve mockup");
   if (/^Blocked:/i.test(c.status)) reasons.push("blocked");
   const agentBusy = c.agent_state === "running" || c.agent_state === "queued";
-  if (!agentBusy && human.some((l) => l.toLowerCase() === c.lane.toLowerCase())) {
-    const i = p.lanes.indexOf(c.lane);
-    reasons.push(c.lane.toLowerCase() === "evidence" ? "review evidence" : `move on from ${c.lane}${p.lanes[i + 1] ? ` → ${p.lanes[i + 1]}` : ""}`);
-  }
+  if (isLane(p, c.lane, REVIEW) && !c.approved_at && !agentBusy) reasons.push("review: Approve or Rework");
+  if (isLane(p, c.lane, "Backlog") && !agentBusy && triaged(c)) reasons.push("triaged: move to Ready to build");
   return reasons;
+}
+
+/** Triage finished on a Backlog card: an agent run ended on it, or a triage status is set (not a placeholder). */
+function triaged(c: Card): boolean {
+  if (c.status.trim() && !/^(Queued|Moved to|Blocked:)/i.test(c.status)) return true;
+  return !!db.query("SELECT 1 FROM agents WHERE card_id = ? AND state = 'done' LIMIT 1").get(c.id);
 }
 
 export function waitingOnHuman(projectRef?: string) {
@@ -346,15 +442,15 @@ export function waitingOnHuman(projectRef?: string) {
       if (reasons.length) out.push({ ...c, reasons });
     }
   }
-  // Questions and blocks first, then by most recently updated.
-  const rank = (c: { reasons: string[] }) => (c.reasons.some((r) => /question|blocked/.test(r)) ? 0 : 1);
+  // Questions, mockups and blocks first, then reviews, then triaged Backlog cards; newest first within each.
+  const rank = (c: { reasons: string[] }) => (c.reasons.some((r) => /question|mockup|blocked/.test(r)) ? 0 : c.reasons.some((r) => /^review/.test(r)) ? 1 : 2);
   return out.sort((a, b) => rank(a) - rank(b) || b.updated_at.localeCompare(a.updated_at));
 }
 
 // ---------- one session per card ----------
-/** The lane where a card gets its own Claude session (project setting, default "Spec"). */
+/** The lane where a card gets its own Claude session (project setting, default "Ready"). */
 export function sessionLane(p: Project): string {
-  const want = p.session_lane ?? "Spec";
+  const want = p.session_lane ?? "Ready";
   return p.lanes.find((l) => l.toLowerCase() === want.toLowerCase()) ?? p.lanes[Math.min(1, p.lanes.length - 1)];
 }
 
@@ -366,6 +462,8 @@ function maybeRequestSession(cardId: number, by: Actor, reason: string) {
   const c = getCard(cardId)!;
   if (c.session_id || c.session_requested_at) return;
   const p = getProject(c.project_id)!;
+  // With auto-agents on, Lanes runs the card's agent itself; no dispatcher session is needed.
+  if ((p.meta as any).auto_agent?.enabled) return;
   const i = p.lanes.indexOf(c.lane);
   if (i < p.lanes.indexOf(sessionLane(p)) || i === p.lanes.length - 1) return;
   requestSession(cardId, by, reason);
@@ -396,16 +494,14 @@ export function claimCard(cardId: number, session: string, actor: Actor) {
 
 export const DEFAULT_PLAYBOOK = `| Lane | What the card's session does | Who moves it on |
 |---|---|---|
-| **Backlog** | Nothing yet (it has no session). | Hari, or the orchestrator when triaging |
-| **Spec** | Write the spec into the card (\`lanes card update --spec-file\`). Keep the status note current. | **You** → Design as soon as the spec is written |
-| **Design** | Design pass, read-only: root cause, proposed change (files and size), an HTML mockup for UX changes, evidence plan. Put it in the card's spec or a linked artifact. | **You** → Decisions when the design is ready |
-| **Decisions** | Turn every open choice into a \`lanes ask\` question with choices. Apply the answers to the spec/design. | **Hari** → Building |
-| **Building** | Build it on a branch or worktree per the repo's rules (read its CLAUDE.md). Record the branch with \`lanes card update --branch\`. Run the tests. | **You** → Evidence when it's done and green |
-| **Evidence** | Publish evidence (screenshots, test results) as an artifact, link it, attach key screenshots with \`lanes attach\`. | **Hari** → Approved, or back to Building with a comment |
-| **Approved** | Land it per the repo's rules (merge, deploy, release steps). Keep the status note current. | **You** → Shipped once it's live |
-| **Shipped** | Write the final status note, stop waiting, and end. | — |
+| **Backlog** | Triage, read-only: retitle the card, log the root cause and whether it's pointed or structural, ask any real product/UX questions (each with a default). Build nothing. | **Hari** → Ready (his only lane move) |
+| **Ready** | Hari's go-ahead. Claim a build lane and move the card to Building. | **You** → Building |
+| **Building** | New screens or redesigns only: first attach an HTML mockup and \`lanes ask <id> "…" --mockup\`, then wait for Hari's Approve before writing app code. Then build it on a branch per the repo's rules, run the tests, attach screenshots of the changed screen. | **You** → Review with the evidence |
+| **Review** | Your evidence waits for Hari's **Approve** or **Rework** button. Approve: land it, push TestFlight if nothing else is in flight, then Shipped. Rework: the card comes back to Building with his comment. | **You** → Shipped, only after Approve |
+| **Shipped** | Write the final status ("Shipped in <build>" or "On main (<sha>), rides with next TestFlight.") and stop. | — |
 
-For a lane not listed here, do what its name says, and ask Hari with \`lanes ask\` if that's unclear. If Hari moves the card backwards, redo that lane's work using his latest comments and answers. Treat every comment as an instruction for this card.`;
+Never move a card into Ready, and never skip Review for a code change (test-only too); Lanes refuses both. A card that needs no change at all closes straight to Shipped with --status "Closed: no change needed (<why>)." Questions go on the card with \`lanes ask <id> "…" --choices "a,b" --default a\`: answering them resumes you, and after ${QUESTION_DEFAULT_HOURS} h unanswered Lanes applies the default. Treat every comment as an instruction for this card.`;
+
 
 export function deleteCard(id: number) {
   db.query("DELETE FROM cards WHERE id = ?").run(id);
@@ -421,12 +517,27 @@ export function addLink(cardId: number, label: string, url: string, actor: Actor
   return r;
 }
 
-export function ask(cardId: number, text: string, choices: string[] | null, actor: Actor) {
+/**
+ * A question on a card. kind "question": a product/UX choice with a default (from `default`, or "(default: X)" in
+ * the text) that Lanes applies after QUESTION_DEFAULT_HOURS. kind "mockup": Approve / Rework on an attached
+ * mockup; never auto-answered.
+ */
+export function ask(cardId: number, text: string, choices: string[] | null, actor: Actor, opts: { kind?: string; default?: string | null } = {}) {
   if (!getCard(cardId)) throw new HttpError(404, `card ${cardId} not found`);
+  if (!text?.trim()) throw new HttpError(400, "question text is required");
+  const kind = opts.kind === "mockup" ? "mockup" : "question";
+  let def: string | null = null;
+  if (kind === "mockup") choices = ["Approve", "Rework"];
+  else {
+    def = String(opts.default ?? "").trim() || text.match(/\(default:\s*([^)]+)\)/i)?.[1]?.trim() || null;
+    if (!def && actor === "claude")
+      throw new HttpError(400, `every question needs a default: add --default "<choice>" (or "(default: <choice>)" in the text). ` +
+        `Lanes applies it if Hari hasn't answered within ${QUESTION_DEFAULT_HOURS} h. Ask only real product/UX choices.`);
+  }
   const r: any = db
-    .query("INSERT INTO questions (card_id, asked_by, text, choices) VALUES (?, ?, ?, ?) RETURNING *")
-    .get(cardId, actor, text, choices?.length ? JSON.stringify(choices) : null);
-  addEvent(cardId, "asked", actor, { question_id: r.id, text, choices });
+    .query("INSERT INTO questions (card_id, asked_by, text, choices, kind, default_answer) VALUES (?, ?, ?, ?, ?, ?) RETURNING *")
+    .get(cardId, actor, text, choices?.length ? JSON.stringify(choices) : null, kind, def);
+  addEvent(cardId, "asked", actor, { question_id: r.id, text, choices, kind, default: def });
   touch(cardId);
   return { ...r, choices };
 }
@@ -435,12 +546,33 @@ export function answer(questionId: number, text: string, actor: Actor) {
   const q: any = db.query("SELECT * FROM questions WHERE id = ?").get(questionId);
   if (!q) throw new HttpError(404, `question ${questionId} not found`);
   if (!text.trim()) throw new HttpError(400, "answer is empty");
+  if (q.kind === "mockup") {
+    if (actor === "claude") throw new HttpError(403, "Only Hari approves a mockup. Leave the question open and stop.");
+    if (!/^(approve|rework)\b/i.test(text.trim())) throw new HttpError(400, 'a mockup answer is "Approve" or "Rework: <what to change>"');
+    if (/^rework\b/i.test(text.trim()) && !text.trim().replace(/^rework\W*/i, "")) throw new HttpError(400, "Rework needs a comment: say what to change");
+  }
   db.transaction(() => {
-    db.query("UPDATE questions SET answer = ?, answered_at = ? WHERE id = ?").run(text, now(), questionId);
-    addEvent(q.card_id, "answered", actor, { question_id: questionId, question: q.text, answer: text });
+    db.query("UPDATE questions SET answer = ?, answered_at = ?, answered_by = ? WHERE id = ?").run(text, now(), actor, questionId);
+    addEvent(q.card_id, "answered", actor, { question_id: questionId, question: q.text, answer: text, kind: q.kind });
     touch(q.card_id);
   })();
   return db.query("SELECT * FROM questions WHERE id = ?").get(questionId);
+}
+
+/**
+ * Questions left unanswered for QUESTION_DEFAULT_HOURS get their default, recorded as actor=system.
+ * Mockup approvals never default. Returns the cards it answered on.
+ */
+export function applyDueDefaults(hours = QUESTION_DEFAULT_HOURS): number[] {
+  const cutoff = new Date(Date.now() - hours * 3600_000).toISOString();
+  const due = db.query(`SELECT * FROM questions WHERE answer IS NULL AND kind = 'question' AND default_answer IS NOT NULL
+                        AND created_at <= ? ORDER BY id`).all(cutoff) as any[];
+  const cards = new Set<number>();
+  for (const q of due) {
+    answer(q.id, `${q.default_answer} (default applied after ${+hours.toFixed(4)} h)`, "system");
+    cards.add(q.card_id);
+  }
+  return [...cards];
 }
 
 export function comment(cardId: number, text: string, actor: Actor) {
@@ -511,7 +643,7 @@ export async function addBacklog(input: { text: string; project?: string; source
     title, lane, text, source, from: input.from ?? null,
     attachments: atts.map((a) => ({ id: a.id, filename: a.filename, mime: a.mime, url: a.url, local_path: a.local_path })),
   });
-  // With auto-agents on, the agent triages the card first; a structural card asks for a session when it moves to Spec.
+  // With auto-agents on, Lanes runs the card's agent itself (triage in Backlog, the build once it's in Ready).
   if (!(p.meta as any).auto_agent?.enabled) maybeRequestSession(card.id, "human", "created");
   return getCardFull(card.id)!;
 }
@@ -554,7 +686,7 @@ export function importData(data: ImportFile) {
       const have = new Set((db.query("SELECT url FROM links WHERE card_id = ?").all(id) as any[]).map((l) => l.url));
       for (const l of c.links ?? []) if (!have.has(l.url)) { addLink(id, l.label, l.url, "claude"); summary.links_added++; }
       if (c.question?.text && !db.query("SELECT 1 FROM questions WHERE card_id = ? AND text = ?").get(id, c.question.text)) {
-        ask(id, c.question.text, c.question.choices ?? null, "claude");
+        ask(id, c.question.text, c.question.choices ?? null, "claude", { default: (c.question as any).default ?? c.question.choices?.[0] ?? "as Claude recommends" });
         summary.questions_added++;
       }
     }

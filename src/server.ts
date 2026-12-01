@@ -134,7 +134,14 @@ async function api(req: Request, url: URL): Promise<Response> {
   }
   if ((r = p.match(/^\/api\/cards\/(\d+)\/questions$/)) && m === "POST") {
     const b = await body(req);
-    return json(store.ask(Number(r[1]), b.text, b.choices ?? null, actor), 201);
+    return json(store.ask(Number(r[1]), b.text, b.choices ?? null, actor, { kind: b.kind, default: b.default }), 201);
+  }
+  // Hari's buttons on a card in Review. Only the board (actor=human) may press them.
+  if ((r = p.match(/^\/api\/cards\/(\d+)\/(approve|rework)$/)) && m === "POST") {
+    if (actor !== "human") throw new store.HttpError(403, `Only Hari can ${r[2]} a card. Leave it in Review and stop.`);
+    const id = Number(r[1]);
+    if (r[2] === "approve") return json(store.approveCard(id, actor));
+    return json(store.reworkCard(id, String((await body(req)).comment ?? ""), actor));
   }
   if ((r = p.match(/^\/api\/cards\/(\d+)\/comments$/)) && m === "POST") {
     const b = await body(req);
@@ -289,6 +296,11 @@ console.log(`Lanes running on port ${server.port}${TOKEN ? " (token required)" :
 console.log(`  local: http://localhost:${server.port}`);
 testflight.startPoller();
 agents.startRunner();
+// Questions left open past LANES_QUESTION_DEFAULT_HOURS get their stated default; the card's agent resumes.
+setInterval(() => {
+  try { for (const id of store.applyDueDefaults()) agents.onDefaultsApplied(id); }
+  catch (e) { console.error("question defaults:", e); }
+}, Number(process.env.LANES_QUESTION_CHECK_SEC ?? 60) * 1000);
 const mdnsHost = HOST === "127.0.0.1" || HOST === "localhost" ? null : advertise(server.port!);
 if (mdnsHost) console.log(`  phone: http://${mdnsHost}:${server.port}`);
 for (const ip of lanIPs()) console.log(`  phone: http://${ip}:${server.port}`);

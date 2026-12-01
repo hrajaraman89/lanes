@@ -11,7 +11,7 @@ const HELP = `lanes: read and write the Lanes board (server at ${BASE})
 
   lanes project add <key> [--name "Display name"] [--repo PATH] [--lanes A,B,C]
   lanes project list [--json]
-  lanes project playbook <key> [--file f.md | --reset] [--session-lane Spec]
+  lanes project playbook <key> [--file f.md | --reset] [--session-lane Ready]
       Print or set what each lane means for the card sessions (markdown).
 
   lanes card create --project P --title T [--lane L] [--spec-file f.md | --spec TEXT]
@@ -25,12 +25,12 @@ const HELP = `lanes: read and write the Lanes board (server at ${BASE})
   lanes card delete <id>
 
   lanes project auto <key> --on|--off  Auto-agents: every new card gets a headless Claude run
-                                       that triages it and ships pointed fixes
+                                       that triages it; Hari's move to Ready starts the build
   lanes agents [--all] [--json]        Auto-agent runs (queued, running, recent)
   lanes agent start|stop|log <card>    Run the agent on a card now, stop it, or read its transcript
   lanes list [--project P] [--lane L] [--json]
 
-  lanes backlog add "text" [--image f.png ...] [--project P] [--from WHO] [--lane Spec]
+  lanes backlog add "text" [--image f.png ...] [--project P] [--from WHO] [--lane Ready]
       Quick capture into Backlog (or another lane). Wakes \`lanes wait\` (kind backlog_added).
   lanes attach <card> <file> [file ...]
 
@@ -42,7 +42,10 @@ const HELP = `lanes: read and write the Lanes board (server at ${BASE})
       Projects + cards + links + questions. Idempotent on project id / card key.
 
   lanes link add <card> <label> <url>
-  lanes ask <card> "question" [--choices a,b,c]
+  lanes ask <card> "question" [--choices a,b,c] --default a
+      A product/UX choice for Hari. Needs a default; Lanes applies it after LANES_QUESTION_DEFAULT_HOURS (12).
+  lanes ask <card> "what the mockup shows" --mockup
+      Ask Hari to Approve or Rework the attached HTML mockup (never auto-answered).
   lanes log <card> "note"
 
   lanes wait [--project P] [--card ID] [--kind K[,K]] [--since EVENT_ID] [--timeout 3000s]
@@ -211,7 +214,7 @@ switch (cmd) {
         if (flags.reset) body.playbook = "";
         if (lane) body.session_lane = lane;
         const p = await req("POST", "/api/projects", body);
-        console.log(`updated ${p.key}: playbook ${p.playbook ? "custom" : "default"}, session lane ${p.session_lane ?? "Spec"}`);
+        console.log(`updated ${p.key}: playbook ${p.playbook ? "custom" : "default"}, session lane ${p.session_lane ?? "Ready"}`);
       } else {
         const res = await fetch(`${BASE}/api/projects/${encodeURIComponent(key)}/playbook`, { headers: TOKEN ? { authorization: `Bearer ${TOKEN}` } : {} }).catch((e) => die(`cannot reach ${BASE} (${e.message})`));
         const text = await res.text();
@@ -313,9 +316,9 @@ switch (cmd) {
   case "ask": {
     const { pos, flags } = parse([sub, ...rest].filter((x) => x !== undefined));
     const [card, text] = pos;
-    if (!card || !text) die('usage: lanes ask <card> "question" [--choices a,b,c]');
+    if (!card || !text) die('usage: lanes ask <card> "question" [--choices a,b,c] --default a | lanes ask <card> "…" --mockup');
     const choices = str(flags.choices)?.split(",").map((s) => s.trim()).filter(Boolean) ?? null;
-    const q = await req("POST", `/api/cards/${card}/questions`, { text, choices });
+    const q = await req("POST", `/api/cards/${card}/questions`, { text, choices, default: str(flags.default), kind: flags.mockup ? "mockup" : "question" });
     console.log(asJson ? JSON.stringify(q) : `asked Q${q.id} on #${card}`);
     break;
   }

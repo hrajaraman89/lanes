@@ -1,6 +1,6 @@
 // Auto-agents: every new card in a project with auto-agents on gets a headless Claude Code run
-// (`claude -p`) in the project's repo. The run triages the card (pointed fix vs structural) and, for a
-// pointed fix, does it end to end per the repo's workflow. Runs are detached child processes, so they
+// (`claude -p`) in the project's repo. The run triages the card in Backlog; once Hari moves it to Ready it
+// builds it, hands it to Review, and after his Approve lands and ships it. Runs are detached child processes, so they
 // survive a Lanes restart; Lanes tracks them by pid and reads the outcome from their stream-json log.
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -102,7 +102,8 @@ const answerTimers = new Map<number, ReturnType<typeof setTimeout>>();
 const ANSWER_IDLE_MS = Number(process.env.LANES_ANSWER_IDLE_SEC ?? 120) * 1000;
 
 export function onHumanAction(e: { card_id: number | null; kind: string; actor: string; payload: any }) {
-  if (!e.card_id || e.actor !== "human" || !["lane_moved", "commented", "answered", "answered_idle", "answered_batch"].includes(e.kind)) return;
+  const kinds = ["lane_moved", "commented", "answered", "answered_idle", "answered_batch", "approved", "rework"];
+  if (!e.card_id || e.actor !== "human" || !kinds.includes(e.kind)) return;
   const c = store.getCard(e.card_id);
   if (!c) return;
   // Answers resume the agent once nothing is left open, or 2 minutes after the last answer (a question can stop
@@ -116,18 +117,41 @@ export function onHumanAction(e: { card_id: number | null; kind: string; actor: 
   }
   const p = store.getProject(c.project_id)!;
   if (!autoEnabled(p)) return;
+  if (e.kind === "lane_moved" && (/^backlog$/i.test(e.payload.to) || e.payload.to === p.lanes[p.lanes.length - 1])) return;
   const last = store.db.query("SELECT * FROM agents WHERE card_id = ? AND session_uuid IS NOT NULL ORDER BY id DESC LIMIT 1").get(c.id) as Agent | null;
-  if (!last?.session_uuid) return;
-  if (e.kind === "lane_moved" && /^backlog$/i.test(e.payload.to)) return;
-  const what = e.kind === "lane_moved" ? `he moved it from ${e.payload.from} to ${e.payload.to}.`
+  if (!last?.session_uuid) {
+    // Moved to Ready before any agent ran on it (captured before auto-agents, or triage still queued): start one.
+    if (e.kind === "lane_moved" && /^ready$/i.test(e.payload.to)) enqueue(c.id, "ready");
+    return;
+  }
+  const mockup = e.kind === "answered" && e.payload?.kind === "mockup";
+  const what = e.kind === "lane_moved" ? (/^ready$/i.test(e.payload.to) ? `he moved it from ${e.payload.from} to Ready: build it.` : `he moved it from ${e.payload.from} to ${e.payload.to}.`)
+    : e.kind === "approved" ? "he tapped Approve on your evidence: land it and ship it."
+    : e.kind === "rework" ? `he tapped Rework on your evidence and it's back in ${e.payload.to}. His comment: "${e.payload.text}"`
+    : mockup ? (/^approve/i.test(e.payload.answer) ? "he approved your mockup: build it." : `he asked for mockup changes: "${e.payload.answer}"`)
     : e.kind.startsWith("answered") ? "he answered your questions (see below; any still open he skipped, so use your judgement or the default)."
     : `he commented: "${e.payload.text}"`;
-  // Fold a move that follows a comment (Send back) into one resume: drop a resume still waiting in the queue.
-  store.db.query("DELETE FROM agents WHERE card_id = ? AND state = 'queued' AND resume_uuid IS NOT NULL").run(c.id);
-  store.db.query("INSERT INTO agents (card_id, reason, resume_uuid, prompt) VALUES (?, ?, ?, ?)")
-    .run(c.id, e.kind === "lane_moved" ? `moved to ${e.payload.to}` : e.kind.startsWith("answered") ? "answers" : "comment", last.session_uuid, resumePrompt(c.id, what));
-  store.addCardEvent(c.id, "agent_queued", "system", { reason: "resume", what });
+  queueResume(c.id, last.session_uuid, e.kind === "lane_moved" ? `moved to ${e.payload.to}` : e.kind.startsWith("answered") ? "answers" : e.kind === "commented" ? "comment" : e.kind, what);
+}
+
+/** Queue a resume of the card's session, replacing one still waiting in the queue (one run carries the latest state). */
+function queueResume(cardId: number, uuid: string, reason: string, what: string) {
+  store.db.query("DELETE FROM agents WHERE card_id = ? AND state = 'queued' AND resume_uuid IS NOT NULL").run(cardId);
+  store.db.query("INSERT INTO agents (card_id, reason, resume_uuid, prompt) VALUES (?, ?, ?, ?)").run(cardId, reason, uuid, resumePrompt(cardId, what));
+  store.addCardEvent(cardId, "agent_queued", "system", { reason: "resume", what });
   queueMicrotask(tick);
+}
+
+/** Lanes applied the default to questions left open too long: resume the card's agent once none are left open. */
+export function onDefaultsApplied(cardId: number) {
+  const c = store.getCard(cardId);
+  if (!c || c.open_questions > 0) return;
+  const p = store.getProject(c.project_id)!;
+  if (!autoEnabled(p)) return;
+  const last = store.db.query("SELECT * FROM agents WHERE card_id = ? AND session_uuid IS NOT NULL ORDER BY id DESC LIMIT 1").get(c.id) as Agent | null;
+  if (!last?.session_uuid) return;
+  queueResume(c.id, last.session_uuid, "defaults applied",
+    `Hari didn't answer within ${store.QUESTION_DEFAULT_HOURS} h, so Lanes applied your stated defaults (see below). Carry on with them.`);
 }
 
 /** Called for every new human-captured card. */
@@ -414,3 +438,4 @@ export function readableLog(cardId: number, agentId?: number, max = 300): { agen
   }
   return { agent: a, lines: lines.slice(-max) };
 }
+

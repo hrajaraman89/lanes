@@ -33,6 +33,8 @@ Data lives in `data/` (git-ignored): `data/lanes.db` and uploaded files under `d
 | `LANES_TESTFLIGHT_INTERVAL_MIN` | `10` | How often to pull TestFlight feedback; `0` disables |
 | `LANES_TESTFLIGHT_BACKFILL_DAYS` | `7` | On first poll, how far back to import |
 | `LANES_MDNS_NAME` | `lanes` | Bonjour name to advertise (`lanes` → `lanes.local`); empty disables it |
+| `LANES_QUESTION_DEFAULT_HOURS` | `12` | Open questions older than this get their stated default (actor=system); mockup approvals never do |
+| `LANES_QUESTION_CHECK_SEC` | `60` | How often to look for questions past that age |
 
 `bun run dev` restarts on file changes.
 
@@ -58,8 +60,9 @@ The service starts Lanes through an interactive login zsh, so the server and the
 On a phone you see one lane at a time. Tap a lane pill or swipe left/right on the board to switch. Desktop widths (900px and up) show the lanes as columns, and you can drag cards between them. "Project links" under the lane pills holds the project's own artifacts and sessions.
 
 Tap a card to open it. The card page shows, in order:
-- open questions, with choice buttons or an answer box
-- the "Move to" buttons and the "Move to <next> →" shortcut
+- "Your move": why it's waiting on you, the mockup or evidence to look at, and your buttons (Approve / Rework on a card in Review or on a mockup, "Move to Ready" on a triaged Backlog card)
+- open questions, with choice buttons or an answer box, and the default that applies after 12 h
+- the "Move to" buttons
 - links and images
 - the rendered spec or note
 - activity, with a comment box
@@ -91,7 +94,7 @@ It talks to `LANES_URL` (default `http://localhost:4747`). Every write it makes 
 ```
 lanes project add <key> [--repo PATH] [--lanes A,B,C]     # create, or update repo/lanes
 lanes project list [--json]
-lanes project playbook <key> [--file f.md | --reset] [--session-lane Spec]
+lanes project playbook <key> [--file f.md | --reset] [--session-lane Ready]
 
 lanes card create --project P --title T [--lane L] [--spec-file f.md | --spec TEXT]
                   [--session local_x] [--status TEXT] [--json]
@@ -103,7 +106,7 @@ lanes card brief <id>                 # starting prompt for the card's own sessi
 lanes card request-session <id>       # ask the dispatcher for a session now
 lanes list [--project P] [--lane L] [--json]
 
-lanes backlog add "text" [--image f.png ...] [--project P] [--from WHO] [--lane Spec]
+lanes backlog add "text" [--image f.png ...] [--project P] [--from WHO] [--lane Ready]
 lanes attach <card> <file> [file ...] # e.g. a screenshot as evidence
 lanes link add <card> <label> <url>   # http(s):// or claude:// only
 lanes ask <card> "question" [--choices a,b,c]
@@ -117,7 +120,20 @@ lanes testflight status | poll | off <project>
 lanes wait [--project P] [--card ID] [--kind K[,K]] [--since EVENT_ID] [--timeout 3000s]
 ```
 
-`--spec-file -` reads the spec from stdin. `--image` takes several files (`--image a.png b.png`) or can repeat. Lane names are case-insensitive but must be one of the project's lanes. Default lanes: **Backlog, Spec, Design, Decisions, Building, Evidence, Approved, Shipped**. Change them per project with `lanes project add ffft --lanes "Backlog,Spec,Building,Done"`.
+`--spec-file -` reads the spec from stdin. `--image` takes several files (`--image a.png b.png`) or can repeat. Lane names are case-insensitive but must be one of the project's lanes (the old names Evidence and On main still resolve to Review and Shipped). Default lanes: **Backlog, Ready, Building, Review, Shipped**. Change them per project with `lanes project add ffft --lanes "Backlog,Ready,Building,Done"`.
+
+`lanes ask` needs a default (`--default a`, or "(default: a)" in the text): ask only real product/UX choices. `lanes ask <card> "…" --mockup` asks Hari to Approve or Rework the attached HTML mockup; that one never defaults.
+
+### Hari's gates
+
+Hari's only lane move is **Backlog → Ready**; it starts the build. Everything else is the agent's, and Lanes refuses (403) these moves for actor=claude:
+- into Ready, or out of Backlog (except a no-change close);
+- Review → Shipped before Hari tapped **Approve**;
+- Backlog/Ready/Building → Shipped (skipping Review), unless the status starts "Closed:" (a no-change close; any code change, test-only included, goes through Review).
+
+Moving into Review needs a screenshot attached during this build, or a status starting "No screenshot: <why>". In Review, Hari taps **Approve** (`POST /api/cards/:id/approve`) or **Rework** with a comment (`POST /api/cards/:id/rework {comment}`, which moves it back to Building); only the board (actor=human) may call them. A card that's on main but not yet on TestFlight sits in Shipped with the status "On main (<sha>), rides with next TestFlight."
+
+Questions are a badge on the card, never a lane. Answering every open question resumes the agent at once; one left open for 12 h (`LANES_QUESTION_DEFAULT_HOURS`) gets its default, recorded as actor=system with "(default applied after 12 h)", and the agent resumes.
 
 `lanes card get <id> --json` lists attachments with both an absolute `url` and a `local_path` on this Mac, so a Claude session can `Read` the image directly:
 
@@ -149,9 +165,9 @@ Blocks until a **human** event arrives with an id greater than `--since`, prints
 
 ```json
 {"id":11,"card_id":1,"kind":"lane_moved","actor":"human",
- "payload":{"from":"Spec","to":"Design","title":"Rest timer survives backgrounding"},
+ "payload":{"from":"Backlog","to":"Ready","title":"Rest timer survives backgrounding"},
  "created_at":"…","project":"Iso Lift","project_key":"ffft",
- "card":{"id":1,"key":"focus-mode","title":"…","lane":"Design","project_key":"ffft","session_id":"local_…","branch":"…","status":"…","open_questions":2}}
+ "card":{"id":1,"key":"focus-mode","title":"…","lane":"Ready","project_key":"ffft","session_id":"local_…","branch":"…","status":"…","open_questions":2}}
 ```
 
 Event kinds and payloads:
@@ -159,12 +175,14 @@ Event kinds and payloads:
 | kind | payload |
 |---|---|
 | `lane_moved` | `{from, to}` |
+| `approved` | `{title}`: Hari tapped Approve on a card in Review |
+| `rework` | `{text, from, to}`: Hari tapped Rework; the card is back in Building |
 | `answered` | `{question_id, question, answer}` |
 | `commented` | `{text}` |
 | `backlog_added` | `{title, text, source, from, attachments:[{id, filename, mime, url, local_path}]}` |
 | `updated` | `{changed fields}` |
 | `attached` | `{files}` |
-| `created` | a card added from "+ Add" straight into Spec (or another non-Backlog lane) |
+| `created` | a card added from "+ Add" straight into Ready (or another non-Backlog lane) |
 | `needs_session` | `{title, lane, repo_path, requested_by, reason}`. Actor `system`, so only `--kind needs_session` sees it |
 
 `--card ID` limits it to one card, which is what a card's own session runs. `--kind` limits it to those kinds from any actor, which is how the dispatcher hears `needs_session`.
@@ -217,26 +235,21 @@ Turn on with `lanes project auto ffft --on` (needs the project's repo path). Fro
 
 What a run does (the brief is in `src/brief.ts`, `agentBrief`):
 
-1. **Triage** (read-only). **pointed**: a specific fix or small upgrade inside existing code. **structural**: model or persisted-state changes, contract changes, new screens or flows, redesigns, open product questions, or anything unsure. It retitles the card and logs the verdict and root cause.
-2. **Structural:** Spec and Design aren't gates. It writes the spec (Spec), does a read-only design pass with an HTML mockup for UX changes (Design), puts its questions on the card with defaults, and stops in **Decisions**. It changes no code.
-3. **Pointed:**
-   - It waits for a free build lane (`scripts/lane_ready.sh`) and claims it with an `item/lanes-<id>-…` branch.
-   - It fixes and tests through `./build.sh` / `./run_ui_test.sh` (machine-wide build lock), rebases, and pushes to `main`.
-   - It hands the lane back clean.
-   - It runs `push_to_testflight.py` only if nothing else is in flight: no other active card in Design–Approved, no other agent running, nobody on the build lock, no busy lane, and the primary checkout clean on `main`. Otherwise it moves the card to **On main** ("rides with the next TestFlight push").
-   - If it gets stuck, it commits to its branch, hands the lane back, asks on the card, sets "Blocked: …" and ends.
+1. **Triage** (read-only). **pointed**: a specific fix or small upgrade inside existing code. **structural**: model or persisted-state changes, contract changes, new screens or flows, redesigns, open product questions, or anything unsure. It retitles the card, logs the verdict and root cause, and may ask questions (each with a default). In Backlog it stops there and builds nothing.
+2. **Hari moves it to Ready** (his only lane move). Lanes resumes the run (or starts one), which claims a build lane (`scripts/lane_claim.sh`) and moves the card to Building itself. If no lane is READY it sets "Waiting for lane" and ends; Lanes resumes it when one frees up.
+3. **Building.** A new screen or a redesign first gets an HTML mockup and a `--mockup` question; the run ends until Hari taps Approve or Rework. Pointed fixes skip that. It builds and tests through `./build.sh` / `./run_ui_test.sh`, attaches screenshots of the changed screen, releases the lane, and moves the card to **Review**.
+4. **Review.** Hari taps **Approve** or **Rework** (with a comment).
+   - Approve: the run lands it on `main` and runs `push_to_testflight.py` only if nothing else is in flight (no other card in Ready, Building or Review that isn't Paused/Blocked, no other agent running, nobody on the build lock, no busy lane, primary checkout clean on `main`), then moves it to **Shipped** ("Shipped in <build>", or "On main (<sha>), rides with next TestFlight.").
+   - Rework: Lanes moves it back to Building and resumes the run with his comment; it returns to Review.
+5. **No change needed** (already fixed, keep as-is): it closes the card straight to Shipped with "Closed: no change needed (…)".
 
-**Hari's gates are Decisions and Evidence.** When you move a card an agent owns, or comment on it, Lanes resumes that card's own session (`claude -p --resume <session>`) with what you did:
-- **Decisions → Building:** it builds it in a lane with your answers applied, publishes evidence, and moves it to Evidence.
-- **Evidence → Approved:** it lands it on `main`, then pushes to TestFlight or parks it in On main, under the same rule as pointed fixes.
-- **Evidence → Building with a comment:** it reworks and returns it to Evidence.
-- **A comment on its own:** it's your instruction for that card.
+If it gets stuck, it commits to its branch, hands the lane back, asks on the card, sets "Blocked: …" and ends.
 
-Answering its questions resumes it too: answers sent together with the card's single **Send answers** button make one resume right away (blanks stay open); an answer sent on its own resumes once nothing is left open, or 2 minutes after the last answer. **Run again** also continues the same session rather than starting over.
+Lanes resumes the card's own session (`claude -p --resume <session>`) when Hari moves it to Ready, taps Approve or Rework (on the evidence or a mockup), answers its questions, or comments. Answers sent together with the card's single **Send answers** button make one resume right away (blanks stay open); an answer sent on its own resumes once nothing is left open, or 2 minutes after the last answer. A question left open for 12 h gets its default and resumes the run too. **Run again** also continues the same session rather than starting over.
 
-A resume waits if the card's previous run is still going. "Waiting on you" on the board lists every card with an open question, a "Blocked:" status, or a card sitting in Decisions or Evidence.
+A resume waits if the card's previous run is still going. "Waiting on you" on the board lists every card with an open question, a mockup to approve, a "Blocked:" status, a card in Review that Hari hasn't approved, or a Backlog card whose triage is done (ready for him to move to Ready).
 
-**Guardrails.** Every run gets a permission rule that denies file edits inside the project's repo path (the primary checkout other sessions share), and its brief says triage and design are read-only. All code changes happen in a claimed build lane. Runs launch fully detached (own session, parent re-homed to launchd), so nothing that stops Lanes can kill them.
+**Guardrails.** Every run gets a permission rule that denies file edits inside the project's repo path (the primary checkout other sessions share), and its brief says triage and mockups are read-only. All code changes happen in a claimed build lane. Runs launch fully detached (own session, parent re-homed to launchd), so nothing that stops Lanes can kill them.
 
 Mechanics:
 - **Limits:** at most 2 runs at once (`LANES_AGENT_MAX`), each capped at 8 h (`LANES_AGENT_MAX_HOURS`).
@@ -245,20 +258,21 @@ Mechanics:
 - **Card page:** shows the run's state, final summary and live transcript, with Stop / Run again buttons. **Open in Claude** imports the run's terminal session into the desktop app (`claude://resume?session=<uuid>`).
 - **Commands:** `lanes agents` lists runs, and `lanes agent start|stop|log <card>` controls one.
 - **Orchestrator:** a queued card gets the status "Queued for the triage agent.", so an orchestrator following the ffft workflow skips triaging it.
+- **Migration:** `bun scripts/migrate-5-lanes.ts ffft [--dry-run]` moved the old eight/nine-lane board to five lanes (Spec/Design/Decisions → Ready, Evidence → Review, Approved → Review with Approve recorded, On main → Shipped). It writes the DB directly, so it starts no agents.
 
 ## One Claude session per card
 
 Each card past Backlog gets its own Claude Code session, which shepherds it all the way to Shipped (spawning subagents as it likes). Lanes can't start desktop Claude sessions itself: `claude://code/new?folder=…&q=…` only opens a pre-filled screen that waits for you to press Send. So one long-running **dispatcher** session starts them.
 
 **When a card asks for a session.** Lanes emits one `needs_session` event when either of these happens to a card with no session:
-- it's added to, or moved into, the project's session lane (default **Spec**; set it with `lanes project playbook ffft --session-lane Spec`), or any later lane before the last;
+- it's added to, or moved into, the project's session lane (default **Ready**; set it with `lanes project playbook ffft --session-lane Ready`), or any later lane before the last. Projects with auto-agents on never ask: Lanes runs their agent itself;
 - someone taps **Start session** on the card page (or runs `lanes card request-session <id>`).
 
 Imports never ask, so a backfill doesn't spawn a crowd of sessions. Each card asks once; if its `session_id` is cleared, it can ask again.
 
 **"+ Add"** has a lane choice:
 - **Backlog** captures it for later and wakes the orchestrator with `backlog_added`.
-- **Spec** creates the card there and asks for a session right away.
+- **Ready** creates the card there and starts building right away.
 
 **The playbook** says what each lane means and who moves the card on. It's the default table (see `lanes project playbook ffft`) unless a project sets its own markdown with `lanes project playbook ffft --file playbook.md`. It goes into every brief.
 
@@ -283,7 +297,7 @@ Its brief tells it everything:
 
 ### The orchestrator, if you keep one
 
-It runs `lanes wait --project ffft` for project-wide human events. It mainly triages `backlog_added`: read `payload.text`, `Read` each `attachments[].local_path`, then move the card into Spec (which brings its session to life), ask a question, or leave it with a status note. Log what you did with `lanes log <card> "…"`; that doesn't wake anyone, because it's actor=claude.
+It runs `lanes wait --project ffft` for project-wide human events. It mainly triages `backlog_added`: read `payload.text`, `Read` each `attachments[].local_path`, then retitle it, ask a question, or leave it with a status note. It never moves a card into Ready; that's Hari's move. Log what you did with `lanes log <card> "…"`; that doesn't wake anyone, because it's actor=claude.
 
 ## API (for scripts)
 
@@ -295,7 +309,6 @@ Every route is under `/api` and speaks JSON. Requests count as `actor=claude` un
 - `POST /cards`
 - `GET|PATCH|DELETE /cards/:id` (`?html` adds `spec_html`)
 - `POST /cards/:id/links` `{label,url}`
-- `POST /cards/:id/questions` `{text,choices}`
 - `POST /cards/:id/comments` `{text}`
 - `POST /cards/:id/attachments` (multipart)
 - `GET /attachments/:id`
@@ -303,7 +316,9 @@ Every route is under `/api` and speaks JSON. Requests count as `actor=claude` un
 - `POST /cards/:id/claim` `{session}`
 - `POST /cards/:id/request-session`
 - `GET /projects/:key/playbook`
-- `POST /questions/:id/answer` `{answer}`
+- `POST /cards/:id/questions` `{text, choices, default, kind: question|mockup}`
+- `POST /questions/:id/answer` `{answer}` (a mockup takes "Approve" or "Rework: <comment>", from Hari only)
+- `POST /cards/:id/approve`, `POST /cards/:id/rework` `{comment}` (Hari only)
 - `POST /backlog`
 - `POST /import`
 - `GET /events?since=&project=&card=&kind=&actor=human&timeout=<s, max 120>` (long-poll)
