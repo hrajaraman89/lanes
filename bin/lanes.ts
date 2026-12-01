@@ -9,7 +9,7 @@ const TOKEN = process.env.LANES_TOKEN ?? "";
 
 const HELP = `lanes: read and write the Lanes board (server at ${BASE})
 
-  lanes project add <key> [--name "Display name"] [--repo PATH] [--lanes A,B,C]
+  lanes project add <key> [--name "Display name"] [--repo PATH] [--lanes A,B,C] [--build-lanes 3]
   lanes project list [--json]
   lanes project playbook <key> [--file f.md | --reset] [--session-lane Ready]
       Print or set what each lane means for the card sessions (markdown).
@@ -33,6 +33,11 @@ const HELP = `lanes: read and write the Lanes board (server at ${BASE})
   lanes backlog add "text" [--image f.png ...] [--project P] [--from WHO] [--lane Ready]
       Quick capture into Backlog (or another lane). Wakes \`lanes wait\` (kind backlog_added).
   lanes attach <card> <file> [file ...]
+
+  lanes shipped --build "2.22.0 (31)" [--sha COMMIT] [--project ffft]
+      The TestFlight build hook: every Shipping card whose "On main (<sha>)" commit is in that build moves to
+      Shipped ("In TestFlight build 2.22.0 (31)."). push_to_testflight.py runs it after each upload; run it by
+      hand only if that step failed. Without --sha it uses the build's tag (v2.22.0-31).
 
   lanes testflight setup <project> --bundle-id com.example.app
   lanes testflight status | poll [--since ISO|--days N] | off <project>
@@ -198,7 +203,7 @@ switch (cmd) {
     if (sub === "add") {
       if (!pos[0]) die("usage: lanes project add <key> [--name NAME] [--repo PATH] [--lanes A,B,C]");
       const lanes = str(flags.lanes)?.split(",").map((s) => s.trim()).filter(Boolean);
-      const p = await req("POST", "/api/projects", { key: pos[0], repo_path: str(flags.repo), lanes, display_name: str(flags.name) });
+      const p = await req("POST", "/api/projects", { key: pos[0], repo_path: str(flags.repo), lanes, display_name: str(flags.name), build_lanes: str(flags["build-lanes"]) });
       console.log(asJson ? JSON.stringify(p, null, 2) : `project ${p.id} ${p.name}  lanes: ${p.lanes.join(" > ")}`);
     } else if (sub === "list") {
       const ps = await req("GET", "/api/projects");
@@ -362,6 +367,19 @@ switch (cmd) {
     }
     const out = await req("POST", `/api/cards/${card}/attachments`, form);
     for (const a of out) console.log(`attached ${a.filename} to #${card}  ${a.local_path}`);
+    break;
+  }
+
+  case "shipped": {
+    const { flags } = parse(process.argv.slice(3));
+    const build = str(flags.build) ?? die('usage: lanes shipped --build "2.22.0 (31)" [--sha COMMIT] [--project ffft]');
+    const project = str(flags.project) ?? process.env.LANES_DEFAULT_PROJECT ?? "ffft";
+    const r = await req("POST", `/api/projects/${encodeURIComponent(project)}/shipped`, { build, sha: str(flags.sha) });
+    if (asJson) { console.log(JSON.stringify(r, null, 2)); break; }
+    console.log(`${r.project}: build ${r.build} (${r.build_sha.slice(0, 9)})`);
+    for (const c of r.moved) console.log(`  #${c.id}  Shipping → Shipped  ${c.title}`);
+    for (const c of r.kept) console.log(`  #${c.id}  stays in Shipping: ${c.why}  ${c.title}`);
+    if (!r.moved.length && !r.kept.length) console.log("  no cards in Shipping");
     break;
   }
 

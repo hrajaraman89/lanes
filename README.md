@@ -60,6 +60,10 @@ The service starts Lanes through an interactive login zsh, so the server and the
 
 On a phone you see one lane at a time. Tap a lane pill or swipe left/right on the board to switch. Desktop widths (900px and up) show the lanes as columns, and you can drag cards between them. "Project links" under the lane pills holds the project's own artifacts and sessions.
 
+Each card tile shows its title, a two-line status, and one compact row: a single state chip ("Waiting on you", "Question · 1", "Building · lane-2", "Queued", "Approved · landing", "On main · next TestFlight", "In TestFlight"…) then "#46 · 2m ago". The lane name, file count and capture source are on the card page only. The **⋯** button on a tile opens **Archive…**.
+
+**Archive.** Hari archives a card that no longer applies (⋯ on the tile, or **Archive…** on the card page, with an optional reason). It leaves the board, its queued agent runs are dropped and a running one is stopped, any build-lane claim it holds is released, and its status becomes "Archived: <reason>" (event `archived`). **Archived (N)** next to the lane pills lists them, each with **Unarchive → Backlog** (event `unarchived`). It's a flag on the card (`archived_at`), not a lane. Only the board (actor=human) may archive (`POST /api/cards/:id/archive {reason}`, `/unarchive`); there's deliberately no CLI command, since the CLI writes as actor=claude.
+
 Tap a card to open it. The card page shows, in order:
 - "Your move": why it's waiting on you, the mockup or evidence to look at, and your buttons (Approve / Rework on a card in Review or on a mockup, "Move to Ready" on a triaged Backlog card)
 - open questions, with choice buttons or an answer box, and the default that applies after 12 h
@@ -70,7 +74,7 @@ Tap a card to open it. The card page shows, in order:
 
 The page follows the system light/dark setting and updates live over SSE (the dot in the top right turns green when connected). The newest or most recently moved cards are at the top of each lane.
 
-**Build lanes.** A strip under "Waiting on you" shows each build lane (`<repo>-lane-N`, claims in `~/.ffft-lanes/lane-N.claim`): the card holding it (linked), its branch, claim age, whether that card's agent is running or queued, and whether it holds the build lock right now. A free lane shows "free". It's read-only; `GET /api/build-lanes` returns the same data.
+**Build lanes.** A strip under "Waiting on you" shows the project's configured build lanes, 1 to N (`<repo>-lane-N`, claims in `~/.ffft-lanes/lane-N.claim`; N is the project setting `lanes project add ffft --build-lanes 3`, else `LANES_BUILD_LANES`, default 3), with an "N/3 busy" badge: the card holding each (linked), its branch, claim age, whether that card's agent is running or queued, and whether it holds the build lock right now. A free lane shows "free". Any other `<repo>-lane-K` folder or claim shows as a muted "1 stray lane folder: ffft-lane-5" note, not a row. It's read-only; `GET /api/build-lanes` returns the same data (`lanes`, `count`, `stray`, `lock`, `queue`).
 
 **+ Add (Backlog capture).** The "+ Add" button opens a text box and an "Add photos" button. On iOS that offers Photo Library, Take Photo or Choose File. On desktop you can also paste or drop images. The first line becomes the title. The card lands in the project's Backlog lane with the images shown inline, and a running `lanes wait` wakes with a `backlog_added` event.
 
@@ -123,7 +127,7 @@ lanes testflight status | poll | off <project>
 lanes wait [--project P] [--card ID] [--kind K[,K]] [--since EVENT_ID] [--timeout 3000s]
 ```
 
-`--spec-file -` reads the spec from stdin. `--image` takes several files (`--image a.png b.png`) or can repeat. Lane names are case-insensitive but must be one of the project's lanes (the old names Evidence and On main still resolve to Review and Shipped). Default lanes: **Backlog, Ready, Building, Review, Shipped**. Change them per project with `lanes project add ffft --lanes "Backlog,Ready,Building,Done"`.
+`--spec-file -` reads the spec from stdin. `--image` takes several files (`--image a.png b.png`) or can repeat. Lane names are case-insensitive but must be one of the project's lanes (the old names Evidence and On main still resolve to Review and Shipping). Default lanes: **Backlog, Ready, Building, Review, Shipping, Shipped**. Change them per project with `lanes project add ffft --lanes "Backlog,Ready,Building,Done"`.
 
 `lanes ask` needs a default (`--default a`, or "(default: a)" in the text): ask only real product/UX choices. `lanes ask <card> "…" --mockup` asks Hari to Approve or Rework the attached HTML mockup; that one never defaults.
 
@@ -131,10 +135,14 @@ lanes wait [--project P] [--card ID] [--kind K[,K]] [--since EVENT_ID] [--timeou
 
 Hari's only lane move is **Backlog → Ready**; it starts the build. Everything else is the agent's, and Lanes refuses (403) these moves for actor=claude:
 - into Ready, or out of Backlog (except a no-change close);
-- Review → Shipped before Hari tapped **Approve**;
+- forward out of Review (only Hari's **Approve** does that; back to Building is fine);
+- into Shipping (only Approve puts a card there);
+- Shipping → Shipped (only the TestFlight build hook does that, below);
 - Backlog/Ready/Building → Shipped (skipping Review), unless the status starts "Closed:" (a no-change close; any code change, test-only included, goes through Review).
 
-Moving into Review needs a screenshot attached during this build, or a status starting "No screenshot: <why>". In Review, Hari taps **Approve** (`POST /api/cards/:id/approve`) or **Rework** with a comment (`POST /api/cards/:id/rework {comment}`, which moves it back to Building); only the board (actor=human) may call them. A card that's on main but not yet on TestFlight sits in Shipped with the status "On main (<sha>), rides with next TestFlight."
+Moving into Review needs a screenshot attached during this build, or a status starting "No screenshot: <why>". In Review, Hari taps **Approve** (`POST /api/cards/:id/approve`, which moves the card to **Shipping** at once, so an approved card never sits in Review) or **Rework** with a comment (`POST /api/cards/:id/rework {comment}`, which moves it back to Building); only the board (actor=human) may call them.
+
+**Shipping → Shipped (the build hook).** In Shipping the agent lands the card on main: status "Landing on main.", then "On main (<sha>), waiting for next TestFlight." When a TestFlight build is uploaded, `lanes shipped --build "2.22.0 (31)" --sha <build commit>` (`POST /api/projects/:key/shipped {build, sha}`) moves every Shipping card whose "On main (<sha>)" commit is an ancestor of the build commit to **Shipped** with "In TestFlight build 2.22.0 (31)." (actor=system, events `lane_moved` via testflight and `shipped`). Cards still landing, or landed after the build commit, stay. Without `--sha` it uses the tag `v2.22.0-31`. ffft's `scripts/push_to_testflight.py` calls it after every upload, so nobody has to remember; it prints the command to run by hand if the call fails. **Shipped** therefore means "in a TestFlight build" (or "Closed: no change needed").
 
 Questions are a badge on the card, never a lane. Answering every open question resumes the agent at once; one left open for 12 h (`LANES_QUESTION_DEFAULT_HOURS`) gets its default, recorded as actor=system with "(default applied after 12 h)", and the agent resumes.
 
@@ -178,7 +186,9 @@ Event kinds and payloads:
 | kind | payload |
 |---|---|
 | `lane_moved` | `{from, to}` |
-| `approved` | `{title}`: Hari tapped Approve on a card in Review |
+| `approved` | `{title, to}`: Hari tapped Approve on a card in Review; Lanes moved it to Shipping |
+| `shipped` | `{build, sha, build_sha}` (actor system): the card is in that TestFlight build |
+| `archived` / `unarchived` | `{title, lane, reason}` / `{title, from, to}`: Hari archived the card / put it back in Backlog |
 | `rework` | `{text, from, to}`: Hari tapped Rework; the card is back in Building |
 | `answered` | `{question_id, question, answer}` |
 | `commented` | `{text}` |
@@ -242,7 +252,7 @@ What a run does (the brief is in `src/brief.ts`, `agentBrief`):
 2. **Hari moves it to Ready** (his only lane move). Lanes resumes the run (or starts one), which claims a build lane (`scripts/lane_claim.sh`) and moves the card to Building itself. If no lane is READY it sets "Waiting for lane" and ends; Lanes resumes it when one frees up.
 3. **Building.** A new screen or a redesign first gets an HTML mockup and a `--mockup` question; the run ends until Hari taps Approve or Rework. Pointed fixes skip that. It builds and tests through `./build.sh` / `./run_ui_test.sh`, attaches screenshots of the changed screen, releases the lane, and moves the card to **Review**.
 4. **Review.** Hari taps **Approve** or **Rework** (with a comment).
-   - Approve: the run lands it on `main` and runs `push_to_testflight.py` only if nothing else is in flight (no other card in Ready, Building or Review that isn't Paused/Blocked, no other agent running, nobody on the build lock, no busy lane, primary checkout clean on `main`), then moves it to **Shipped** ("Shipped in <build>", or "On main (<sha>), rides with next TestFlight.").
+   - Approve: Lanes moves the card to **Shipping** and resumes the run, which lands it on `main` ("Landing on main." → "On main (<sha>), waiting for next TestFlight.") and runs `push_to_testflight.py` only if nothing else is in flight (no other card in Ready, Building or Review that isn't Paused/Blocked, or in Shipping still landing, no other agent running, nobody on the build lock, no busy lane, primary checkout clean on `main`). The push's build hook moves it (and every other landed Shipping card in the build) to **Shipped**.
    - Rework: Lanes moves it back to Building and resumes the run with his comment; it returns to Review.
 5. **No change needed** (already fixed, keep as-is): it closes the card straight to Shipped with "Closed: no change needed (…)".
 
@@ -255,13 +265,13 @@ A resume waits if the card's previous run is still going. "Waiting on you" on th
 **Guardrails.** Every run gets a permission rule that denies file edits inside the project's repo path (the primary checkout other sessions share), and its brief says triage and mockups are read-only. All code changes happen in a claimed build lane. Runs launch fully detached (own session, parent re-homed to launchd), so nothing that stops Lanes can kill them.
 
 Mechanics:
-- **Limits:** at most 2 runs at once (`LANES_AGENT_MAX`), each capped at 8 h (`LANES_AGENT_MAX_HOURS`).
+- **Limits:** at most 4 runs at once (`LANES_AGENT_MAX`; 3 build lanes plus room for a triage run), each capped at 8 h (`LANES_AGENT_MAX_HOURS`).
 - **Restarts:** runs are detached processes, so they survive a Lanes restart. Lanes tracks them by pid and reads the outcome from the run's stream-json log (`data/agents/`).
 - **Login:** runs use the terminal `claude` login, which is separate from the desktop app's. If it has lapsed, queued cards wait and the card page says so. Fix it with `claude auth login`.
 - **Card page:** shows the run's state, final summary and live transcript, with Stop / Run again buttons. **Open in Claude** imports the run's terminal session into the desktop app (`claude://resume?session=<uuid>`).
 - **Commands:** `lanes agents` lists runs, and `lanes agent start|stop|log <card>` controls one.
 - **Orchestrator:** a queued card gets the status "Queued for the triage agent.", so an orchestrator following the ffft workflow skips triaging it.
-- **Migration:** `bun scripts/migrate-5-lanes.ts ffft [--dry-run]` moved the old eight/nine-lane board to five lanes (Spec/Design/Decisions → Ready, Evidence → Review, Approved → Review with Approve recorded, On main → Shipped). It writes the DB directly, so it starts no agents.
+- **Migration:** `bun scripts/migrate-shipping-lane.ts ffft [--dry-run]` added Shipping: Shipped cards with "On main … rides with next TestFlight" and approved Review cards moved to Shipping. Earlier, `bun scripts/migrate-5-lanes.ts ffft [--dry-run]` moved the old eight/nine-lane board to five lanes (Spec/Design/Decisions → Ready, Evidence → Review, Approved → Review with Approve recorded, On main → Shipped). It writes the DB directly, so it starts no agents.
 
 ## One Claude session per card
 
@@ -321,7 +331,10 @@ Every route is under `/api` and speaks JSON. Requests count as `actor=claude` un
 - `GET /projects/:key/playbook`
 - `POST /cards/:id/questions` `{text, choices, default, kind: question|mockup}`
 - `POST /questions/:id/answer` `{answer}` (a mockup takes "Approve" or "Rework: <comment>", from Hari only)
-- `POST /cards/:id/approve`, `POST /cards/:id/rework` `{comment}` (Hari only)
+- `POST /cards/:id/approve` (moves it to Shipping), `POST /cards/:id/rework` `{comment}` (Hari only)
+- `POST /cards/:id/archive` `{reason}`, `POST /cards/:id/unarchive` (Hari only)
+- `POST /projects/:key/shipped` `{build, sha}` (the TestFlight build hook)
+- `GET /cards?project=&lane=&archived` (archived cards only with `archived`)
 - `GET /build-lanes?project=`
 - `POST /backlog`
 - `POST /import`

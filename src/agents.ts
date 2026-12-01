@@ -7,7 +7,7 @@ import { join } from "node:path";
 import * as store from "./db";
 import { agentBrief, resumePrompt } from "./brief";
 
-const MAX_RUNNING = Number(process.env.LANES_AGENT_MAX ?? 2);
+const MAX_RUNNING = Number(process.env.LANES_AGENT_MAX ?? 4);
 const MAX_HOURS = Number(process.env.LANES_AGENT_MAX_HOURS ?? 8);
 const CLAUDE = process.env.LANES_CLAUDE_BIN || Bun.which("claude") || join(process.env.HOME ?? "", ".local/bin/claude");
 const TOOLS = ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "Task", "TodoWrite", "WebFetch", "WebSearch"];
@@ -70,6 +70,7 @@ export function listAgents(all = false): (Agent & { title: string; project: stri
 export function enqueue(cardId: number, reason: string, actor: store.Actor = "system") {
   const c = store.getCard(cardId);
   if (!c) throw new store.HttpError(404, `card ${cardId} not found`);
+  if (c.archived_at) throw new store.HttpError(409, `card ${cardId} is archived; unarchive it first`);
   const p = store.getProject(c.project_id)!;
   if (!p.repo_path) throw new store.HttpError(400, `project ${p.key} has no repo path`);
   const live = store.db.query("SELECT id FROM agents WHERE card_id = ? AND state IN ('queued','running')").get(cardId);
@@ -105,7 +106,7 @@ export function onHumanAction(e: { card_id: number | null; kind: string; actor: 
   const kinds = ["lane_moved", "commented", "answered", "answered_idle", "answered_batch", "approved", "rework"];
   if (!e.card_id || e.actor !== "human" || !kinds.includes(e.kind)) return;
   const c = store.getCard(e.card_id);
-  if (!c) return;
+  if (!c || c.archived_at) return;
   // Answers resume the agent once nothing is left open, or 2 minutes after the last answer (a question can stop
   // mattering, e.g. "if A: …" when he rejected A). Several answers in a row make one run.
   if (e.kind.startsWith("answered")) { clearTimeout(answerTimers.get(c.id)); answerTimers.delete(c.id); }
@@ -145,7 +146,7 @@ function queueResume(cardId: number, uuid: string, reason: string, what: string)
 /** Lanes applied the default to questions left open too long: resume the card's agent once none are left open. */
 export function onDefaultsApplied(cardId: number) {
   const c = store.getCard(cardId);
-  if (!c || c.open_questions > 0) return;
+  if (!c || c.archived_at || c.open_questions > 0) return;
   const p = store.getProject(c.project_id)!;
   if (!autoEnabled(p)) return;
   const last = store.db.query("SELECT * FROM agents WHERE card_id = ? AND session_uuid IS NOT NULL ORDER BY id DESC LIMIT 1").get(c.id) as Agent | null;
@@ -258,7 +259,7 @@ function claimedCards(): Set<string> {
 }
 
 /** A run ended (done, failed, stopped, timed out): drop its card's lane claims, unless the card has another run queued or running. */
-function reapClaims(cardId: number) {
+function reapClaims(cardId: number, why = "the card's run ended without releasing it") {
   if (hasLiveRun(cardId) || !existsSync(CLAIM_DIR)) return;
   for (const name of readdirSync(CLAIM_DIR)) {
     if (!/^lane-\d+\.claim$/.test(name)) continue;
@@ -267,8 +268,8 @@ function reapClaims(cardId: number) {
     try { card = readFileSync(join(dir, "card"), "utf8").trim(); } catch { continue; }
     if (card !== String(cardId)) continue;
     rmSync(dir, { recursive: true, force: true });
-    console.log(`agents: released ${name} held by card #${cardId} (its run ended)`);
-    store.addCardEvent(cardId, "lane_released", "system", { lane: name.replace(/\.claim$/, ""), why: "the card's run ended without releasing it" });
+    console.log(`agents: released ${name} held by card #${cardId} (${why})`);
+    store.addCardEvent(cardId, "lane_released", "system", { lane: name.replace(/\.claim$/, ""), why });
   }
 }
 
@@ -283,7 +284,7 @@ async function wakeLaneWaiters() {
   const waiting = store.db.query(`
     SELECT c.id, c.project_id, (SELECT MAX(COALESCE(a.ended_at, a.created_at)) FROM agents a WHERE a.card_id = c.id) AS since
     FROM cards c
-    WHERE c.status LIKE 'Waiting for lane%'
+    WHERE c.status LIKE 'Waiting for lane%' AND c.archived_at IS NULL
       AND EXISTS (SELECT 1 FROM agents a WHERE a.card_id = c.id)
       AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.card_id = c.id AND a.state IN ('queued','running'))
     ORDER BY since`).all() as { id: number; project_id: number; since: string }[];
@@ -332,8 +333,10 @@ async function wakeLaneWaiters() {
 
 function finishInner(a: Agent, state: string, summary: string) {
   store.db.query("UPDATE agents SET state = ?, summary = ?, ended_at = ? WHERE id = ?").run(state, summary.slice(0, 4000), new Date().toISOString(), a.id);
-  if (!store.getCard(a.card_id)) return;
+  const card = store.getCard(a.card_id);
+  if (!card) return;
   store.addCardEvent(a.card_id, "agent_finished", "system", { agent_id: a.id, state, summary: summary.slice(0, 6000) });
+  if (card.archived_at) return; // archived by Hari: no retries, keep his "Archived: …" status
   // An auth failure isn't the card's fault: re-queue it so it runs once the CLI is logged in again.
   if (state === "failed" && /Failed to authenticate|not logged in|Invalid API key|OAuth/i.test(summary)) {
     auth = { ok: false, checkedAt: Date.now(), detail: "The claude CLI isn't logged in. Run `claude auth login` in a terminal; queued cards start once it is." };
@@ -346,6 +349,24 @@ function finishInner(a: Agent, state: string, summary: string) {
     if (/^Queued for the triage agent|^Agent /.test(c.status) || !c.status)
       store.updateCard(a.card_id, { status: `Blocked: the agent run ${state === "timed_out" ? "timed out" : state}. ${summary.slice(0, 200)}` }, "claude");
   }
+}
+
+/**
+ * Hari archived the card: drop its queued runs, stop a running one, and release any build-lane claim it holds
+ * (the same reaper a finished run goes through). Returns what it did.
+ */
+export function onArchived(cardId: number) {
+  const dequeued = store.db.query("DELETE FROM agents WHERE card_id = ? AND state = 'queued'").run(cardId).changes;
+  let stopped = 0;
+  for (const a of store.db.query("SELECT * FROM agents WHERE card_id = ? AND state = 'running'").all(cardId) as Agent[]) {
+    if (a.pid && alive(a.pid)) { try { process.kill(-a.pid, "SIGTERM"); } catch { try { process.kill(a.pid, "SIGTERM"); } catch {} } }
+    finish(a, "stopped", "Card archived by Hari.");
+    stopped++;
+  }
+  clearTimeout(answerTimers.get(cardId)); answerTimers.delete(cardId);
+  const before = claimedCards().has(String(cardId));
+  reapClaims(cardId, "the card was archived");
+  return { dequeued, stopped, released_claim: before && !claimedCards().has(String(cardId)) };
 }
 
 export function stop(cardId: number) {
@@ -399,6 +420,7 @@ export function tick() {
       if (running >= MAX_RUNNING) break;
       // Never two runs on one card (they'd share a session).
       if (store.db.query("SELECT 1 FROM agents WHERE card_id = ? AND state = 'running'").get(a.card_id)) continue;
+      if (store.getCard(a.card_id)?.archived_at) { store.db.query("DELETE FROM agents WHERE id = ?").run(a.id); continue; }
       start(a);
       running++;
     }
@@ -441,18 +463,23 @@ export function readableLog(cardId: number, agentId?: number, max = 300): { agen
 
 // ---------- build lanes (read-only view: which card holds which lane, and the build lock) ----------
 const BUILD_LOCK_DIR = process.env.LANES_BUILD_LOCK_DIR || join(process.env.HOME ?? "", ".ffft-build-lane");
+/** How many build lanes a project has (project meta build_lanes, else LANES_BUILD_LANES, default 3). */
+export const buildLaneCount = (p: store.Project) => Number((p.meta as any).build_lanes) || Number(process.env.LANES_BUILD_LANES) || 3;
 const readIn = (dir: string, f: string) => { try { return readFileSync(join(dir, f), "utf8").trim(); } catch { return ""; } };
 
 export function buildLanes(projectRef?: string) {
   const projects = projectRef ? [store.getProject(projectRef)].filter(Boolean) as store.Project[] : store.listProjects().filter((p) => p.repo_path);
   const p = projects.find((x) => x.repo_path);
-  if (!p?.repo_path) return { lanes: [], lock: null, queue: [] };
+  if (!p?.repo_path) return { lanes: [], count: 0, stray: [], lock: null, queue: [] };
   const repo = p.repo_path.replace(/\/+$/, "");
   const parent = join(repo, "..");
   const base = repo.split("/").pop()!;
-  const nums = new Set<number>();
-  try { for (const n of readdirSync(parent)) { const m = n.match(new RegExp(`^${base}-lane-(\\d+)$`)); if (m) nums.add(Number(m[1])); } } catch {}
-  if (existsSync(CLAIM_DIR)) for (const n of readdirSync(CLAIM_DIR)) { const m = n.match(/^lane-(\d+)\.claim$/); if (m) nums.add(Number(m[1])); }
+  // The configured lanes 1..N are the rows; any other <repo>-lane-K folder or lane-K claim is a stray, shown as a note.
+  const count = buildLaneCount(p);
+  const nums = Array.from({ length: count }, (_, i) => i + 1);
+  const strays = new Set<number>();
+  try { for (const n of readdirSync(parent)) { const m = n.match(new RegExp(`^${base}-lane-(\\d+)$`)); if (m && !(Number(m[1]) >= 1 && Number(m[1]) <= count)) strays.add(Number(m[1])); } } catch {}
+  if (existsSync(CLAIM_DIR)) for (const n of readdirSync(CLAIM_DIR)) { const m = n.match(/^lane-(\d+)\.claim$/); if (m && !(Number(m[1]) >= 1 && Number(m[1]) <= count)) strays.add(Number(m[1])); }
   // The build lock: owner, pid, since, what it's running, and "branch …, in <folder>".
   const lockDir = join(BUILD_LOCK_DIR, "lock");
   const lock = existsSync(lockDir) ? {
@@ -463,7 +490,11 @@ export function buildLanes(projectRef?: string) {
   const lockAlive = !!lock && (!lock.pid || alive(lock.pid));
   let queue: string[] = [];
   try { queue = readdirSync(join(BUILD_LOCK_DIR, "queue")).filter((n) => !n.startsWith(".")).sort().map((n) => n.split("-").slice(2).join("-")); } catch {}
-  const lanes = [...nums].sort((a, b) => a - b).map((n) => {
+  const stray = [...strays].sort((a, b) => a - b).map((n) => {
+    const folder = join(parent, `${base}-lane-${n}`);
+    return { lane: `lane-${n}`, name: `${base}-lane-${n}`, folder, exists: existsSync(folder), claimed: existsSync(join(CLAIM_DIR, `lane-${n}.claim`)) };
+  });
+  const lanes = nums.map((n) => {
     const folder = join(parent, `${base}-lane-${n}`);
     const claimDir = join(CLAIM_DIR, `lane-${n}.claim`);
     const claimed = existsSync(claimDir);
@@ -486,5 +517,5 @@ export function buildLanes(projectRef?: string) {
       holds_build_lock: holdsLock,
     };
   });
-  return { lanes, lock: lock && lockAlive ? lock : null, queue };
+  return { lanes, count, stray, lock: lock && lockAlive ? lock : null, queue };
 }

@@ -87,11 +87,20 @@ async function api(req: Request, url: URL): Promise<Response> {
   if (p === "/api/projects" && m === "POST") {
     const b = await body(req);
     if (!b.key && !b.name) throw new store.HttpError(400, "key is required");
-    return json(store.upsertProject(b.key ?? b.name, b.repo_path, b.lanes, { name: b.display_name, playbook: b.playbook, session_lane: b.session_lane }));
+    const existing = store.getProject(b.key ?? b.name);
+    const meta = b.build_lanes !== undefined ? { ...(existing?.meta ?? {}), build_lanes: Number(b.build_lanes) || undefined } as any : undefined;
+    return json(store.upsertProject(b.key ?? b.name, b.repo_path, b.lanes, { name: b.display_name, playbook: b.playbook, session_lane: b.session_lane, meta }));
+  }
+  // The TestFlight build hook: push_to_testflight.py (or `lanes shipped`) calls it after an upload.
+  if ((r = p.match(/^\/api\/projects\/([^/]+)\/shipped$/)) && m === "POST") {
+    const b = await body(req);
+    return json(store.markShipped(decodeURIComponent(r[1]), String(b.build ?? ""), b.sha ?? null));
   }
 
-  if (p === "/api/cards" && m === "GET")
-    return json(store.listCards({ project: url.searchParams.get("project") ?? undefined, lane: url.searchParams.get("lane") ?? undefined }));
+  if (p === "/api/cards" && m === "GET") {
+    const cards = store.listCards({ project: url.searchParams.get("project") ?? undefined, lane: url.searchParams.get("lane") ?? undefined, archived: url.searchParams.has("archived") });
+    return json(cards.map((c) => ({ ...c, waiting: store.waitingReasons(c, store.getProject(c.project_id)!) })));
+  }
   if (p === "/api/cards" && m === "POST") return json(store.createCard(await body(req), actor), 201);
 
   if ((r = p.match(/^\/api\/cards\/(\d+)$/))) {
@@ -142,6 +151,14 @@ async function api(req: Request, url: URL): Promise<Response> {
     const id = Number(r[1]);
     if (r[2] === "approve") return json(store.approveCard(id, actor));
     return json(store.reworkCard(id, String((await body(req)).comment ?? ""), actor));
+  }
+  // Archive / unarchive: Hari's action only. Archiving stops the card's agent runs and frees its lane claim.
+  if ((r = p.match(/^\/api\/cards\/(\d+)\/(archive|unarchive)$/)) && m === "POST") {
+    if (actor !== "human") throw new store.HttpError(403, `Only Hari can ${r[2]} a card.`);
+    const id = Number(r[1]);
+    if (r[2] === "unarchive") return json(store.unarchiveCard(id, actor));
+    const card = store.archiveCard(id, String((await req.json().catch(() => ({}))).reason ?? ""), actor);
+    return json({ ...card, agent: agents.onArchived(id) });
   }
   if ((r = p.match(/^\/api\/cards\/(\d+)\/comments$/)) && m === "POST") {
     const b = await body(req);

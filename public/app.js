@@ -124,8 +124,9 @@ function renderBuildLanes() {
   if (el.hidden) return;
   const collapsed = store.get("lanes-buildlanes-collapsed") === "1";
   const busy = b.lanes.filter((l) => !l.free).length;
+  const stray = b.stray || [];
   el.innerHTML = `<details ${collapsed ? "" : "open"}>
-    <summary><span class="wtitle">Build lanes</span><span class="wcount ${busy ? "has" : ""}">${busy}/${b.lanes.length}</span>
+    <summary><span class="wtitle">Build lanes</span><span class="wcount ${busy ? "has" : ""}">${busy}/${b.count || b.lanes.length} busy</span>
       ${b.lock ? `<span class="bl-lock">build lock: ${esc(b.lock.owner)}${b.lock.since ? ` · ${ago(b.lock.since)}` : ""}</span>` : `<span class="bl-lock">build lock free</span>`}
       ${b.queue?.length ? `<span class="bl-lock">${b.queue.length} waiting</span>` : ""}</summary>
     <div class="bl-rows">${b.lanes.map((l) => `<div class="bl-row ${l.free ? "free" : ""}">
@@ -138,6 +139,7 @@ function renderBuildLanes() {
            ${l.agent_state ? `<span class="chip agent">agent ${esc(l.agent_state)}</span>` : `<span class="chip">no agent run</span>`}
            ${l.holds_build_lock ? `<span class="badge" title="${esc(b.lock?.what || "")}">holds build lock${b.lock?.what ? `: ${esc(b.lock.what.split(" ")[0])}` : ""}</span>` : ""}</span>`}
     </div>`).join("")}</div>
+    ${stray.length ? `<div class="bl-stray">${stray.length} stray lane folder${stray.length > 1 ? "s" : ""}: ${stray.map((x) => esc(x.name) + (x.claimed ? " (claimed)" : "")).join(", ")}</div>` : ""}
   </details>`;
   el.querySelector("details").addEventListener("toggle", (e) => store.set("lanes-buildlanes-collapsed", e.target.open ? null : "1"));
 }
@@ -147,7 +149,10 @@ async function loadBoard() {
   if (!state.project) { renderBoard(); return; }
   loadWaiting();
   loadBuildLanes();
-  state.cards = await api("GET", `/api/cards?project=${encodeURIComponent(state.project.key)}`);
+  [state.cards, state.archived] = await Promise.all([
+    api("GET", `/api/cards?project=${encodeURIComponent(state.project.key)}`),
+    api("GET", `/api/cards?archived&project=${encodeURIComponent(state.project.key)}`).catch(() => state.archived || []),
+  ]);
   const saved = store.get(`lanes-lane:${state.project.key}`);
   if (!state.lane || !state.project.lanes.includes(state.lane)) {
     state.lane = state.project.lanes.includes(saved) ? saved : firstBusyLane();
@@ -183,18 +188,66 @@ function setLane(lane, scroll = true) {
   if (scroll) $(`#lanepicker button[data-lane="${CSS.escape(lane)}"]`)?.scrollIntoView({ inline: "center", block: "nearest", behavior: "smooth" });
 }
 
-// "Waiting on you" badge on a card tile: open questions and mockups to approve (never a lane).
-function qBadge(c) {
+// Which build lane a card holds right now (from the Build lanes strip), e.g. "lane-2".
+function laneOfCard(id) {
+  return state.buildLanes?.lanes?.find((l) => l.card?.id === id)?.lane || null;
+}
+
+// One chip that says where a card stands, lane-relevant: what Hari needs to do, or what the agent is doing.
+function stateChip(c) {
   const qs = (c.open_questions || 0) - (c.open_mockups || 0);
-  return `${qs > 0 ? `<span class="badge">${qs} question${qs > 1 ? "s" : ""}</span>` : ""}${c.open_mockups ? `<span class="badge">mockup</span>` : ""}`;
+  const busy = c.agent_state === "running" || c.agent_state === "queued";
+  const lane = c.lane.toLowerCase();
+  const s = c.status || "";
+  if (c.archived_at) return ["Archived", "muted"];
+  if (c.open_mockups) return ["Mockup to approve", "you"];
+  if (qs > 0) return [`Question · ${qs}`, "you"];
+  if (/^Blocked:/i.test(s)) return ["Blocked", "warn"];
+  if (lane === "review" && !c.approved_at && !busy) return ["Waiting on you", "you"];
+  if (lane === "shipping") return /^On main \(/i.test(s) ? ["On main · next TestFlight", "ok"] : ["Approved · landing", "agent"];
+  if (lane === "shipped") return /^Closed:/i.test(s) ? ["Closed", "muted"] : /^In TestFlight/i.test(s) ? ["In TestFlight", "ok"] : null;
+  if (c.agent_state === "queued") return ["Queued", "agent"];
+  if (c.agent_state === "running") {
+    const bl = laneOfCard(c.id);
+    if (lane === "building" || bl) return [`Building${bl ? ` · ${bl}` : ""}`, "agent"];
+    return [lane === "backlog" ? "Triaging" : "Agent running", "agent"];
+  }
+  if (/^Waiting for lane/i.test(s)) return ["Waiting for lane", "muted"];
+  if (lane === "backlog" && c.waiting?.some((r) => /^triaged/.test(r))) return ["Triaged · your move", "you"];
+  return null;
 }
 
 function cardHTML(c) {
-  return `<a class="card" href="#/${encodeURIComponent(state.project.key)}/${c.id}" draggable="true" data-id="${c.id}">
-    <div class="t"><span>${esc(c.title)}</span>${qBadge(c)}</div>
-    ${c.status ? `<div class="status">${esc(c.status)}</div>` : ""}
-    <div class="meta"><span class="chip">${esc(c.lane)}</span><span>#${c.id}</span>${c.approved_at && c.lane === "Review" ? `<span class="chip agent">approved</span>` : ""}${c.agent_state === "running" || c.agent_state === "queued" ? `<span class="chip agent">agent ${c.agent_state}</span>` : ""}${c.attachment_count ? `<span class="chip">${c.attachment_count} file${c.attachment_count > 1 ? "s" : ""}</span>` : ""}${c.source && c.source !== "import" ? `<span>via ${esc(c.source)}</span>` : ""}<span>${ago(c.updated_at)}</span></div>
-  </a>`;
+  const chip = stateChip(c);
+  return `<div class="card" data-id="${c.id}" draggable="true">
+    <a class="card-link" href="#/${encodeURIComponent(state.project.key)}/${c.id}">
+      <div class="t">${esc(c.title)}</div>
+      ${c.status ? `<div class="status">${esc(c.status)}</div>` : ""}
+      <div class="meta">${chip ? `<span class="state ${chip[1]}">${esc(chip[0])}</span>` : ""}<span class="mtext">#${c.id} · ${ago(c.updated_at)}</span></div>
+    </a>
+    <button class="card-menu" data-card-menu="${c.id}" aria-label="Card actions" title="Card actions">⋯</button>
+    ${state.menuFor === c.id ? `<div class="card-actions"><button class="btn small" data-archive="${c.id}">Archive…</button><button class="btn small" data-menu-close>Cancel</button></div>` : ""}
+  </div>`;
+}
+
+function archivedHTML(c) {
+  return `<div class="card archived">
+    <a class="card-link" href="#/${encodeURIComponent(state.project.key)}/${c.id}">
+      <div class="t">${esc(c.title)}</div>
+      ${c.status ? `<div class="status">${esc(c.status)}</div>` : ""}
+      <div class="meta"><span class="state muted">was in ${esc(c.lane)}</span><span class="mtext">#${c.id} · ${ago(c.archived_at)}</span></div>
+    </a>
+    <div class="card-actions"><button class="btn small" data-unarchive="${c.id}">Unarchive → Backlog</button></div>
+  </div>`;
+}
+
+async function archiveFlow(id) {
+  const card = state.cards.find((c) => c.id === id) || state.card;
+  const reason = prompt(`Archive #${id}${card ? ` "${card.title}"` : ""}?\nIt leaves the board and its agent stops. Reason (optional):`, "");
+  if (reason === null) return false;
+  await api("POST", `/api/cards/${id}/archive`, { reason: reason.trim() });
+  toast("Archived");
+  return true;
 }
 
 function renderBoard() {
@@ -210,12 +263,22 @@ function renderBoard() {
   const lanes = state.project.lanes;
   const by = Object.fromEntries(lanes.map((l) => [l, []]));
   for (const c of state.cards) (by[c.lane] ||= []).push(c);
+  const nArch = state.archived?.length || 0;
+  const archBtn = nArch || state.showArchived ? `<button class="archived-link" data-show-archived aria-current="${!!state.showArchived}">Archived (${nArch})</button>` : "";
+  if (state.showArchived) {
+    picker.classList.add("archiving");
+    picker.innerHTML = `<button data-lane="${esc(state.lane || lanes[0])}">‹ Board</button>${archBtn}`;
+    board.innerHTML = `<section class="lane-col current archived-view"><h2><span>Archived</span><span>${nArch}</span></h2>
+      <div class="cards">${(state.archived || []).map(archivedHTML).join("") || `<div class="empty">Nothing archived</div>`}</div></section>`;
+    return;
+  }
+  picker.classList.remove("archiving");
   picker.innerHTML = lanes
     .map((l) => {
       const q = by[l].some((c) => c.open_questions);
       return `<button data-lane="${esc(l)}" aria-current="${l === state.lane}">${esc(l)}<span class="n">${by[l].length}</span>${q ? '<span class="qdot" title="Open questions"></span>' : ""}</button>`;
     })
-    .join("");
+    .join("") + archBtn;
   board.innerHTML = lanes
     .map((l) => `<section class="lane-col ${l === state.lane ? "current" : ""}" data-lane="${esc(l)}">
       <h2><span>${esc(l)}</span><span>${by[l].length}</span></h2>
@@ -226,8 +289,21 @@ function renderBoard() {
 
 // lane picker + swipe between lanes on phones
 $("#lanepicker").addEventListener("click", (e) => {
+  if (e.target.closest("[data-show-archived]")) { state.showArchived = !state.showArchived; return renderBoard(); }
   const b = e.target.closest("button[data-lane]");
-  if (b) setLane(b.dataset.lane);
+  if (b) { state.showArchived = false; setLane(b.dataset.lane); }
+});
+
+// Card ⋯ menu (Archive), and Unarchive in the archived view.
+$("#board").addEventListener("click", async (e) => {
+  const t = e.target;
+  const m = t.closest("[data-card-menu]");
+  if (m) { e.preventDefault(); const id = Number(m.dataset.cardMenu); state.menuFor = state.menuFor === id ? null : id; return renderBoard(); }
+  if (t.closest("[data-menu-close]")) { e.preventDefault(); state.menuFor = null; return renderBoard(); }
+  const a = t.closest("[data-archive]");
+  if (a) { e.preventDefault(); state.menuFor = null; if (await archiveFlow(Number(a.dataset.archive))) await loadBoard(); else renderBoard(); return; }
+  const u = t.closest("[data-unarchive]");
+  if (u) { e.preventDefault(); await api("POST", `/api/cards/${u.dataset.unarchive}/unarchive`, {}); toast("Back in Backlog"); return loadBoard(); }
 });
 {
   let x0 = 0, y0 = 0, t0 = 0;
@@ -380,6 +456,9 @@ const KIND_TEXT = {
   lane_moved: (p) => `moved ${esc(p.from)} → <b>${esc(p.to)}</b>`,
   answered: (p) => `answered “${esc(p.question)}”: <span class="txt">${esc(p.answer)}</span>`,
   approved: () => `<b>approved</b> the evidence`,
+  archived: (p) => `<b>archived</b> the card${p.reason ? `: ${esc(p.reason)}` : ""}`,
+  unarchived: (p) => `<b>unarchived</b> it to ${esc(p.to)}`,
+  shipped: (p) => `included it in TestFlight build <b>${esc(p.build)}</b>`,
   rework: (p) => `asked for <b>rework</b>:<span class="txt">${esc(p.text)}</span>`,
   migrated: (p) => `moved to the five-lane board: ${esc(p.from)} → <b>${esc(p.to)}</b>`,
   asked: (p) => p.text_html ? `asked:<div class="txt md">${p.text_html}</div>` : `asked: <span class="txt">${esc(p.text)}</span>`,
@@ -424,20 +503,23 @@ function renderDetail() {
     <div class="d-head"><button class="back" data-close>‹ ${esc(c.project)}</button><span class="spacer"></span>
       ${next ? `<button class="btn small primary" data-move="${esc(next)}">Move to ${esc(next)} →</button>` : ""}</div>
     <h1 id="d-title">${esc(c.title)}</h1>
-    <div class="d-sub"><span class="chip">${esc(c.lane)}</span><span>#${c.id}</span><span>updated ${ago(c.updated_at)}</span>
+    <div class="d-sub"><span class="chip">${esc(c.lane)}</span><span>#${c.id}</span><span>updated ${ago(c.updated_at)}</span>${c.attachments.length ? `<span>· ${c.attachments.length} file${c.attachments.length > 1 ? "s" : ""}</span>` : ""}
       ${c.source && c.source !== "import" ? `<span>· via ${esc(c.source)}${c.source_from ? ` from ${esc(c.source_from)}` : ""}</span>` : ""}
       ${c.branch ? `<span class="session">${esc(c.branch)}</span>` : ""}</div>
+    ${c.archived_at ? `<section class="yourmove archived-note"><div class="ym-head">Archived <span class="ym-why">${ago(c.archived_at)}</span></div>
+      <div class="ym-actions"><button class="btn primary" data-unarchive-card>Unarchive → Backlog</button></div></section>` : ""}
     ${sessionControls(c.session_id, c)}
-    ${yourMove(c)}
+    ${c.archived_at ? "" : yourMove(c)}
     ${agentSection(c)}
     ${c.status ? `<section class="block"><h3>Status</h3><div class="status-note">${esc(c.status)}</div></section>` : ""}
     ${open.length ? `<section class="block"><h3>Open questions (${open.length})</h3>${openHTML}</section>` : ""}
     ${c.links.length ? `<section class="block"><h3>Links</h3><div class="links">
       ${[...c.links].reverse().map((l) => `<a href="${esc(l.url)}" target="_blank" rel="noopener"><span>${esc(l.label)}</span><small>${esc(l.url.replace(/^https?:\/\//, ""))}</small></a>`).join("")}
     </div></section>` : ""}
-    <section class="block"><h3>Move to</h3><div class="move">
+    ${c.archived_at ? "" : `<section class="block"><h3>Move to</h3><div class="move">
       ${c.lanes.map((l) => `<button class="btn" data-move="${esc(l)}" aria-pressed="${l === c.lane}">${esc(l)}</button>`).join("")}
     </div></section>
+    <section class="block"><div class="move"><button class="btn" data-archive-card>Archive…</button></div></section>`}
     ${c.attachments.length ? `<section class="block"><h3>Attachments</h3><div class="atts">
       ${c.attachments.map((a) => a.mime.startsWith("image/")
         ? `<a href="${fileURL(a)}" target="_blank" rel="noopener"><img src="${fileURL(a)}" alt="${esc(a.filename)}" loading="lazy"></a>`
@@ -608,9 +690,11 @@ $("#sheet").addEventListener("click", async (e) => {
     if (box) box.value = on ? ch.dataset.value : "";
     return;
   }
+  if (t.closest("[data-archive-card]")) { if (await archiveFlow(state.card.id)) return go(state.project?.key); return; }
+  if (t.closest("[data-unarchive-card]")) { await api("POST", `/api/cards/${state.card.id}/unarchive`, {}); toast("Back in Backlog"); return refresh(state.card.id); }
   if (t.closest("[data-approve]")) {
     await api("POST", `/api/cards/${state.card.id}/approve`, {});
-    toast("Approved; the agent lands it");
+    toast("Approved; moved to Shipping");
     return refresh(state.card.id);
   }
   if (t.closest("[data-rework]")) {

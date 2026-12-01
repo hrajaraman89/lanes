@@ -23,7 +23,7 @@ case "${1:-}" in
   <array><string>/bin/zsh</string><string>-lic</string><string>cd "$DIR" &amp;&amp; exec bun src/server.ts</string></array>
   <key>WorkingDirectory</key><string>$DIR</string>
   <key>EnvironmentVariables</key>
-  <dict><key>LANES_AGENT_MAX_HOURS</key><string>8</string></dict>
+  <dict><key>LANES_AGENT_MAX_HOURS</key><string>8</string><key>LANES_AGENT_MAX</key><string>4</string></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>10</integer>

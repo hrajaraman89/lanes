@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
 
-export const DEFAULT_LANES = ["Backlog", "Ready", "Building", "Review", "Shipped"];
+export const DEFAULT_LANES = ["Backlog", "Ready", "Building", "Review", "Shipping", "Shipped"];
 
 /** Hours an open question waits before Lanes answers it with its default (LANES_QUESTION_DEFAULT_HOURS, default 12). */
 export const QUESTION_DEFAULT_HOURS = Number(process.env.LANES_QUESTION_DEFAULT_HOURS ?? 12);
@@ -108,6 +108,7 @@ addColumn("cards", "approved_at", "TEXT");           // set when Hari taps Appro
 addColumn("questions", "kind", "TEXT NOT NULL DEFAULT 'question'"); // question | mockup
 addColumn("questions", "default_answer", "TEXT");    // applied by Lanes after QUESTION_DEFAULT_HOURS
 addColumn("questions", "answered_by", "TEXT");       // human | system (default applied) | claude
+addColumn("cards", "archived_at", "TEXT");           // set when Hari archives a card: hidden from the board, no agent runs
 db.exec(`
 UPDATE projects SET key = name WHERE key IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_key ON projects(key);
@@ -163,7 +164,7 @@ export type Card = {
   id: number; project_id: number; project: string; project_key: string; key: string | null; title: string; spec: string;
   lane: string; session_id: string | null; status: string; branch: string | null; source: string | null;
   source_from: string | null; session_requested_at: string | null; position: number; created_at: string; updated_at: string;
-  approved_at: string | null; open_questions: number; open_mockups: number; attachment_count: number;
+  approved_at: string | null; archived_at: string | null; open_questions: number; open_mockups: number; attachment_count: number;
 };
 const CARD_SELECT = `
   SELECT c.*, p.name AS project, p.key AS project_key,
@@ -173,8 +174,9 @@ const CARD_SELECT = `
     (SELECT state FROM agents g WHERE g.card_id = c.id ORDER BY g.id DESC LIMIT 1) AS agent_state
   FROM cards c JOIN projects p ON p.id = c.project_id`;
 
-export function listCards(f: { project?: string; lane?: string } = {}): Card[] {
-  const where: string[] = [];
+/** Archived cards are left out unless archived: true (then only archived cards). */
+export function listCards(f: { project?: string; lane?: string; archived?: boolean } = {}): Card[] {
+  const where: string[] = [f.archived ? "c.archived_at IS NOT NULL" : "c.archived_at IS NULL"];
   const args: any[] = [];
   if (f.project) {
     const p = getProject(f.project);
@@ -207,7 +209,7 @@ export function getCardFull(id: number) {
 }
 
 /** Old lane names that still resolve, so runs started before the five-lane board keep working. */
-const LEGACY_LANES: Record<string, string> = { evidence: "Review", "on main": "Shipped" };
+const LEGACY_LANES: Record<string, string> = { evidence: "Review", "on main": "Shipping" };
 
 function resolveLane(p: Project, lane: string): string {
   const hit = p.lanes.find((l) => l.toLowerCase() === lane.toLowerCase())
@@ -263,6 +265,8 @@ export function updateCard(
 ) {
   const card = getCard(id);
   if (!card) throw new HttpError(404, `card ${id} not found`);
+  if (card.archived_at && actor === "claude" && !opts.fromImport)
+    throw new HttpError(409, `card ${id} was archived by Hari (${card.status}). Leave it alone and stop.`);
   const p = getProject(card.project_id)!;
   if (patch.session_id !== undefined) patch.session_id = String(patch.session_id).trim() || (null as any);
   return db.transaction(() => {
@@ -299,6 +303,7 @@ export function updateCard(
 
 // ---------- lane names ----------
 const REVIEW = "Review";
+const SHIPPING = "Shipping";
 const laneIdx = (p: Project, name: string) => p.lanes.findIndex((l) => l.toLowerCase() === name.toLowerCase());
 const isLane = (p: Project, lane: string, name: string) => lane.toLowerCase() === name.toLowerCase() && laneIdx(p, name) >= 0;
 
@@ -337,17 +342,20 @@ function checkEvidenceGate(card: Card, p: Project, status?: string) {
 
 // ---------- Hari's gates (enforced for actor=claude) ----------
 /**
- * Backlog → Ready is Hari's only lane move; Review's exit is his Approve button. For actor=claude:
+ * Backlog → Ready is Hari's only lane move; Review's exit is his Approve button, which moves the card to Shipping
+ * itself; Shipping's exit is the TestFlight build hook (`lanes shipped`). For actor=claude:
  * - never into Ready, and never out of Backlog except a no-change close;
- * - Review → Shipped only after Hari tapped Approve;
+ * - never forward out of Review (Approve moves it to Shipping; moving back to Building is fine);
+ * - never into Shipping (only Approve puts a card there), never Shipping → Shipped (only the build hook does);
  * - nothing reaches Shipped without passing Review, except a no-change close ("Closed: …" status) from
  *   Backlog, Ready or Building.
- * Moving back (Review → Building) is always fine. Projects without these lane names aren't gated.
+ * Projects without these lane names aren't gated.
  */
 function checkGates(card: Card, p: Project, to: string, status?: string) {
   const from = card.lane;
   const last = p.lanes[p.lanes.length - 1];
   const r = laneIdx(p, REVIEW);
+  const sh = laneIdx(p, SHIPPING);
   const s = (status ?? card.status ?? "").trim();
   const noChangeClose = to === last && /^closed:/i.test(s);
   if (isLane(p, to, "Ready"))
@@ -355,12 +363,16 @@ function checkGates(card: Card, p: Project, to: string, status?: string) {
   if (isLane(p, from, "Backlog") && !noChangeClose)
     throw new HttpError(403, `Backlog → ${to}: a card leaves Backlog only when Hari moves it to Ready. Triage it, leave it in Backlog and stop.` +
       (to === last ? ` (A no-change close may go to ${last} with --status "Closed: no change needed (<why>).")` : ""));
-  if (r < 0 || to !== last) return;
-  if (from === p.lanes[r]) {
-    if (!card.approved_at)
-      throw new HttpError(403, `${REVIEW} → ${to} needs Hari's Approve; leave card ${card.id} in ${REVIEW} and stop.`);
-    return;
-  }
+  if (r < 0) return;
+  const toIdx = laneIdx(p, to);
+  if (from === p.lanes[r] && toIdx > r)
+    throw new HttpError(403, `${REVIEW} → ${to} is Hari's Approve button (it moves the card to ${sh >= 0 ? SHIPPING : to} itself). Leave card ${card.id} in ${REVIEW} and stop.`);
+  if (sh >= 0 && isLane(p, from, SHIPPING) && to === last)
+    throw new HttpError(403, `${SHIPPING} → ${to} happens only when a TestFlight build containing the card is uploaded: push_to_testflight.py moves it (or \`lanes shipped --build "<version> (<build>)" --sha <sha>\` after a push). ` +
+      `Leave card ${card.id} in ${SHIPPING} with --status "On main (<sha>), waiting for next TestFlight." and stop.`);
+  if (sh >= 0 && isLane(p, to, SHIPPING))
+    throw new HttpError(403, `Only Hari's Approve moves a card into ${SHIPPING}. Move it to ${REVIEW} with its evidence and stop.`);
+  if (to !== last) return;
   if (laneIdx(p, from) < r) {
     if (noChangeClose) return;
     throw new HttpError(403, `${from} → ${to} skips ${REVIEW}. Every code change, test-only included, goes to ${REVIEW} with its evidence and waits for Hari's Approve. ` +
@@ -387,15 +399,69 @@ function reviewCard(id: number) {
   return { card, p };
 }
 
-/** Approve: the agent lands it, ships or parks it, and moves it to Shipped itself. */
+/** Approve: Lanes moves the card to Shipping right away (so an approved card never sits in Review); the agent lands it. */
 export function approveCard(id: number, actor: Actor) {
-  const { card } = reviewCard(id);
-  if (card.approved_at) return card;
+  const { card, p } = reviewCard(id);
+  const to = p.lanes[laneIdx(p, SHIPPING)] ?? null;
   db.transaction(() => {
-    db.query("UPDATE cards SET approved_at = ?, status = ?, updated_at = ? WHERE id = ?").run(now(), "Approved by Hari; landing it.", now(), id);
-    addEvent(id, "approved", actor, { title: card.title });
+    db.query("UPDATE cards SET approved_at = COALESCE(approved_at, ?), status = ?, updated_at = ? WHERE id = ?").run(now(), "Approved by Hari; landing on main.", now(), id);
+    if (to) {
+      db.query("UPDATE cards SET lane = ?, position = (SELECT COALESCE(MAX(position), 0) + 1 FROM cards) WHERE id = ?").run(to, id);
+      // The move is recorded as system (it's part of the Approve); the approved event is his and wakes the agent.
+      addEvent(id, "lane_moved", "system", { from: card.lane, to, title: card.title, via: "approve" });
+    }
+    addEvent(id, "approved", actor, { title: card.title, ...(to ? { to } : {}) });
   })();
   return getCard(id)!;
+}
+
+// ---------- the TestFlight build hook (Shipping → Shipped) ----------
+/** The sha in an "On main (<sha>) …" status, or null while the card is still landing. */
+export function onMainSha(status: string): string | null {
+  return status.match(/^On main \(([0-9a-f]{7,40})\)/i)?.[1] ?? null;
+}
+
+/**
+ * A TestFlight build was uploaded: every Shipping card whose "On main (<sha>)" commit is in the build moves to
+ * Shipped with "In TestFlight build <build>." Recorded as actor=system. `sha` is the build's commit; without it,
+ * the tag push_to_testflight.py makes (v<version>-<build>) is used. Cards still landing, or landed after the
+ * build's commit, stay in Shipping.
+ */
+export function markShipped(projectRef: string, build: string, sha?: string | null) {
+  const p = getProject(projectRef);
+  if (!p) throw new HttpError(404, `project ${projectRef} not found`);
+  const label = build.trim();
+  if (!label) throw new HttpError(400, 'build is required, e.g. "2.22.0 (31)"');
+  const shipping = p.lanes[laneIdx(p, SHIPPING)];
+  if (!shipping) throw new HttpError(400, `project ${p.key} has no ${SHIPPING} lane`);
+  if (!p.repo_path) throw new HttpError(400, `project ${p.key} has no repo path`);
+  const git = (...a: string[]) => Bun.spawnSync(["git", "-C", p.repo_path!, ...a], { timeout: 10_000 });
+  let buildSha = String(sha ?? "").trim();
+  if (!buildSha) {
+    const m = label.match(/^(\d+(?:\.\d+)*)\s*\((\d+)\)$/);
+    const tag = m ? `v${m[1]}-${m[2]}` : "";
+    const r = tag ? git("rev-parse", "--verify", "-q", `${tag}^{commit}`) : null;
+    buildSha = r?.success ? r.stdout.toString().trim() : "";
+    if (!buildSha) throw new HttpError(400, `no --sha given and no tag ${tag || "v<version>-<build>"} in ${p.repo_path}: pass the build's commit with --sha`);
+  }
+  if (!git("cat-file", "-e", `${buildSha}^{commit}`).success) git("fetch", "-q", "origin");
+  if (!git("cat-file", "-e", `${buildSha}^{commit}`).success) throw new HttpError(400, `commit ${buildSha} not found in ${p.repo_path}`);
+  const moved: { id: number; title: string; sha: string }[] = [];
+  const kept: { id: number; title: string; why: string }[] = [];
+  const status = `In TestFlight build ${label}.`;
+  for (const c of listCards({ project: p.key, lane: shipping })) {
+    const cs = onMainSha(c.status);
+    if (!cs) { kept.push({ id: c.id, title: c.title, why: "not on main yet (status has no \"On main (<sha>)\")" }); continue; }
+    if (!git("merge-base", "--is-ancestor", cs, buildSha).success) { kept.push({ id: c.id, title: c.title, why: `${cs} isn't in this build` }); continue; }
+    db.transaction(() => {
+      db.query("UPDATE cards SET lane = ?, status = ?, position = (SELECT COALESCE(MAX(position), 0) + 1 FROM cards), updated_at = ? WHERE id = ?")
+        .run(p.lanes[p.lanes.length - 1], status, now(), c.id);
+      addEvent(c.id, "lane_moved", "system", { from: shipping, to: p.lanes[p.lanes.length - 1], title: c.title, via: "testflight", build: label });
+      addEvent(c.id, "shipped", "system", { build: label, sha: cs, build_sha: buildSha });
+    })();
+    moved.push({ id: c.id, title: c.title, sha: cs });
+  }
+  return { project: p.key, build: label, build_sha: buildSha, moved, kept };
 }
 
 /** Rework: back to the build lane with Hari's comment; the agent reworks it and returns it to Review. */
@@ -409,6 +475,37 @@ export function reworkCard(id: number, text: string, actor: Actor) {
     // The move is recorded as system (it isn't a lane move Hari made); the rework event is his and wakes waiters.
     addEvent(id, "lane_moved", "system", { from: card.lane, to: build, title: card.title, via: "rework" });
     addEvent(id, "rework", actor, { text, from: card.lane, to: build, title: card.title });
+  })();
+  return getCard(id)!;
+}
+
+// ---------- archive (Hari's action) ----------
+/** Hides a card from the board. The caller (server) stops its agent runs and releases its lane claims. */
+export function archiveCard(id: number, reason: string, actor: Actor) {
+  if (actor !== "human") throw new HttpError(403, "Only Hari archives a card. Leave it as it is and stop.");
+  const card = getCard(id);
+  if (!card) throw new HttpError(404, `card ${id} not found`);
+  if (card.archived_at) return card;
+  const why = reason.trim() || "no longer applicable";
+  db.transaction(() => {
+    db.query("UPDATE cards SET archived_at = ?, status = ?, updated_at = ? WHERE id = ?").run(now(), `Archived: ${why}`, now(), id);
+    addEvent(id, "archived", actor, { title: card.title, lane: card.lane, reason: why });
+  })();
+  return getCard(id)!;
+}
+
+/** Puts an archived card back in Backlog. */
+export function unarchiveCard(id: number, actor: Actor) {
+  if (actor !== "human") throw new HttpError(403, "Only Hari unarchives a card.");
+  const card = getCard(id);
+  if (!card) throw new HttpError(404, `card ${id} not found`);
+  if (!card.archived_at) return card;
+  const p = getProject(card.project_id)!;
+  const backlog = p.lanes.find((l) => /^backlog$/i.test(l)) ?? p.lanes[0];
+  db.transaction(() => {
+    db.query("UPDATE cards SET archived_at = NULL, approved_at = NULL, lane = ?, status = ?, position = (SELECT COALESCE(MAX(position), 0) + 1 FROM cards), updated_at = ? WHERE id = ?")
+      .run(backlog, "Unarchived by Hari; back in Backlog.", now(), id);
+    addEvent(id, "unarchived", actor, { title: card.title, from: card.lane, to: backlog });
   })();
   return getCard(id)!;
 }
@@ -497,10 +594,11 @@ export const DEFAULT_PLAYBOOK = `| Lane | What the card's session does | Who mov
 | **Backlog** | Triage, read-only: retitle the card, log the root cause and whether it's pointed or structural, ask any real product/UX questions (each with a default). Build nothing. | **Hari** → Ready (his only lane move) |
 | **Ready** | Hari's go-ahead. Claim a build lane and move the card to Building. | **You** → Building |
 | **Building** | New screens or redesigns only: first attach an HTML mockup and \`lanes ask <id> "…" --mockup\`, then wait for Hari's Approve before writing app code. Then build it on a branch per the repo's rules, run the tests, attach screenshots of the changed screen. | **You** → Review with the evidence |
-| **Review** | Your evidence waits for Hari's **Approve** or **Rework** button. Approve: land it, push TestFlight if nothing else is in flight, then Shipped. Rework: the card comes back to Building with his comment. | **You** → Shipped, only after Approve |
-| **Shipped** | Write the final status ("Shipped in <build>" or "On main (<sha>), rides with next TestFlight.") and stop. | — |
+| **Review** | Your evidence waits for Hari's **Approve** or **Rework** button, nothing else. Approve moves the card to Shipping. Rework moves it back to Building with his comment. | **Hari's buttons** |
+| **Shipping** | Approved. Land it on main (status "Landing on main", then "On main (<sha>), waiting for next TestFlight."). Push TestFlight if nothing else is in flight. | **The TestFlight build hook** → Shipped |
+| **Shipped** | In a TestFlight build ("In TestFlight build <version> (<build>).") or closed with no change. | — |
 
-Never move a card into Ready, and never skip Review for a code change (test-only too); Lanes refuses both. A card that needs no change at all closes straight to Shipped with --status "Closed: no change needed (<why>)." Questions go on the card with \`lanes ask <id> "…" --choices "a,b" --default a\`: answering them resumes you, and after ${QUESTION_DEFAULT_HOURS} h unanswered Lanes applies the default. Treat every comment as an instruction for this card.`;
+Never move a card into Ready or Shipping, never forward out of Review, never Shipping → Shipped (push_to_testflight.py does that when it uploads a build, or \`lanes shipped --build "<version> (<build>)" --sha <sha>\`), and never skip Review for a code change (test-only too); Lanes refuses all of these. A card that needs no change at all closes straight to Shipped with --status "Closed: no change needed (<why>)." Questions go on the card with \`lanes ask <id> "…" --choices "a,b" --default a\`: answering them resumes you, and after ${QUESTION_DEFAULT_HOURS} h unanswered Lanes applies the default. Treat every comment as an instruction for this card.`;
 
 
 export function deleteCard(id: number) {

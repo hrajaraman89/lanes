@@ -13,7 +13,7 @@ export function cardBrief(id: number, port: number): string {
   const answered = c.questions.filter((q: any) => q.answer);
   const section = (title: string, body: string) => (body.trim() ? `\n## ${title}\n\n${body.trim()}\n` : "");
 
-  return `You are the session that owns Lanes card #${c.id}, "${c.title}", in project ${p.name}${p.repo_path ? ` (repo: ${p.repo_path})` : ""}. You shepherd this one card from ${c.lane} all the way to Shipped. Spawn subagents whenever that helps; you stay responsible for the card.${env}
+  return `You are the session that owns Lanes card #${c.id}, "${c.title}", in project ${p.name}${p.repo_path ? ` (repo: ${p.repo_path})` : ""}. You shepherd this one card from ${c.lane} until it is landed on main (Shipping) and then in a TestFlight build (Shipped). Spawn subagents whenever that helps; you stay responsible for the card.${env}
 
 ## Start
 
@@ -36,7 +36,7 @@ Start with cursor ${cursor}. Each line it prints is one event as JSON (lane_move
 ## Keep the card current
 
 - \`lanes card update ${c.id} --status "…"\`: one or two plain sentences on where things stand. Update it whenever that changes. A status describes only this card's own state and next step: never mention other cards or their states (that goes stale), and never say "move to X" once the card is already in X. When Hari moves the card, Lanes replaces the status with "Moved to <lane> by Hari"; write a fresh one as soon as you act on the move.
-- \`lanes card update ${c.id} --lane <Lane>\`: only for the moves the playbook gives to you. Never move a card into Ready (Hari's only move), never out of Review without his Approve, never skip Review for a code change. Lanes answers those with a 403: do what it says and stop.
+- \`lanes card update ${c.id} --lane <Lane>\`: only for the moves the playbook gives to you. Never move a card into Ready (Hari's only move) or into Shipping (his Approve does that), never forward out of Review, never Shipping → Shipped (the TestFlight build hook does that), never skip Review for a code change. Lanes answers those with a 403: do what it says and stop.
 - \`lanes ask ${c.id} "question" --choices "a,b" --default a\`: only real product/UX choices, always with a default. Hari answers from his phone; after ${store.QUESTION_DEFAULT_HOURS} h Lanes applies the default. A mockup to approve: attach the HTML, then \`lanes ask ${c.id} "<what it shows>" --mockup\` (Approve / Rework, never defaulted).
 - \`lanes link add ${c.id} <label> <url>\`, \`lanes attach ${c.id} <file>\`, \`lanes log ${c.id} "note"\`, \`lanes card update ${c.id} --branch <branch> --spec-file <f.md>\`.
 
@@ -81,10 +81,11 @@ Full card: \`lanes card get ${c.id} --json\`.
 - **Backlog:** captured. You triage it, read-only, and stop. You never build a card in Backlog.
 - **Ready:** Hari moved it here. That is his go-ahead to build, and his only lane move. You claim a build lane and move the card to Building yourself.
 - **Building:** yours. New screens or redesigns get a mockup Hari approves first; everything else goes straight to code.
-- **Review:** your evidence waits for Hari's **Approve** or **Rework** button. Approve → you land it, ship it and move it to Shipped. Rework → Lanes moves it back to Building with his comment and resumes you.
-- **Shipped:** done.
+- **Review:** your evidence waits for Hari's **Approve** or **Rework** button, nothing else. Approve → Lanes moves the card to Shipping and resumes you. Rework → Lanes moves it back to Building with his comment and resumes you.
+- **Shipping:** approved. You land it on main; then it waits for the next TestFlight build.
+- **Shipped:** in a TestFlight build. push_to_testflight.py moves every landed Shipping card here when it uploads a build. Also where no-change closes go.
 
-Lanes enforces Hari's gates and answers a forbidden move with a 403. You never move a card into Ready, never move it out of Review without his Approve, and never skip Review for a code change (test-only changes too). The one exception: a card that needs no change at all closes straight to Shipped (see "Closing without a change"). When you get a 403, do what it says and stop.
+Lanes enforces Hari's gates and answers a forbidden move with a 403. You never move a card into Ready or Shipping, never move it forward out of Review, never move it Shipping → Shipped yourself, and never skip Review for a code change (test-only changes too). The one exception: a card that needs no change at all closes straight to Shipped (see "Closing without a change"). When you get a 403, do what it says and stop.
 
 # Hard rules
 
@@ -128,19 +129,20 @@ Pointed fixes and changes without a new or redesigned screen skip this step. Oth
    A launch or home screen proves only that the app starts; it isn't evidence. Look at each PNG (Read it) before attaching it and check it shows the fix. Lanes refuses to move a card into Review without a screenshot attached during this build, unless the status starts "No screenshot: <why>" (for a change with nothing visible, like a backend or data fix, or a state the simulator can't reach even with a test-only override). If you can't capture the changed screen, don't move to Review: set \`--status "Blocked: can't capture <screen>: <why>. Work is on <branch>."\` and stop.
 5. **Hand it to Review.** Commit, release the lane with your work on the branch (detach at origin/main, then \`${repo}/scripts/lane_release.sh <n>\`), then \`lanes card update ${c.id} --lane Review --status "<what changed and what to look at, one or two sentences>"\` and end the run. Don't push the branch.
 
-# Step 4: after Hari's Approve (you're resumed)
+# Step 4: after Hari's Approve (you're resumed; the card is already in Shipping)
 
 His Approve is your permission to land it and to push TestFlight when nothing else is in flight.
-1. **Land it.** Claim a lane, \`git switch <your item branch>\` (or cut a fresh branch from it), \`git fetch origin main && git rebase origin/main\`, run \`./build.sh\` and your targeted tests once more, then \`git push origin HEAD:main\`. If the push is rejected because main moved, rebase and retry. If \`cloudflare/\` changed, deploy the worker as the repo docs describe. Hand the lane back (detach at origin/main, \`${repo}/scripts/lane_release.sh <n>\`).
-2. **TestFlight, only if nothing else is in flight.** Something else is in flight if any of these is true:
-   - \`lanes list --project ${p.key} --json\` shows another card (not #${c.id}) in Ready, Building or Review whose status doesn't start with "Paused:" or "Blocked:".
+1. **Land it.** \`lanes card update ${c.id} --status "Landing on main."\` Claim a lane, \`git switch <your item branch>\` (or cut a fresh branch from it), \`git fetch origin main && git rebase origin/main\`, run \`./build.sh\` and your targeted tests once more, then \`git push origin HEAD:main\`. If the push is rejected because main moved, rebase and retry. If \`cloudflare/\` changed, deploy the worker as the repo docs describe. Hand the lane back (detach at origin/main, \`${repo}/scripts/lane_release.sh <n>\`).
+2. **Record it:** \`lanes card update ${c.id} --status "On main (<short sha of your landed commit>), waiting for next TestFlight."\` Keep that exact "On main (<sha>)" start: the TestFlight build hook reads the sha to decide the card is in the build. Leave the card in Shipping; Lanes refuses Shipping → Shipped from you.
+3. **TestFlight, only if nothing else is in flight.** Something else is in flight if any of these is true:
+   - \`lanes list --project ${p.key} --json\` shows another card (not #${c.id}) in Ready, Building or Review whose status doesn't start with "Paused:" or "Blocked:", or in Shipping whose status doesn't start with "On main (".
    - \`lanes agents --json\` shows another auto-agent running (not card #${c.id}).
    - \`scripts/build_lane.sh status\` shows anyone else holding or waiting for the build lock.
    - \`scripts/lane_ready.sh\` reports a lane busy.
    - ${repo} isn't on \`main\`, has uncommitted changes, or \`git -C ${repo} pull --ff-only\` fails.
 
-   If anything is in flight: \`lanes card update ${c.id} --lane Shipped --status "On main (<short sha>), rides with next TestFlight."\` and stop.
-   Otherwise: \`cd ${repo} && git pull --ff-only && python3 scripts/push_to_testflight.py\` (read docs-for-md/cli-tools.md first for its known altool quirk), then \`lanes card update ${c.id} --lane Shipped --status "Shipped in <version> (<build>)."\`
+   If anything is in flight: stop here. The card rides with the next TestFlight push, whoever runs it.
+   Otherwise: \`cd ${repo} && git pull --ff-only && python3 scripts/push_to_testflight.py\` (read docs-for-md/cli-tools.md first for its known altool quirk). After the upload it calls the Lanes build hook itself, which moves this card and every other landed Shipping card to Shipped with "In TestFlight build <version> (<build>)." Check with \`lanes card get ${c.id}\`; if the script printed that the hook failed, run the \`lanes shipped --build "<version> (<build>)" --sha <build commit>\` command it printed.
 
 # Closing without a change
 
@@ -165,16 +167,17 @@ export function resumePrompt(id: number, what: string): string {
 
 The card is now in ${c.lane}${c.approved_at ? " (Hari approved it)" : ""}.${answered ? `\nAnswered questions:\n${answered}` : ""}${open ? `\nStill open:\n${open}` : ""}${comments ? `\nHis latest comments (newest first):\n${comments}` : ""}
 
-The board is now ${p.lanes.join(" → ")}. Hari's only lane move is Backlog → Ready; his other gates are buttons (mockup Approve/Rework, Review Approve/Rework) and questions, which Lanes answers with your default after ${store.QUESTION_DEFAULT_HOURS} h. Carry on under your original brief's rules (build lanes, build lock, never touching ${p.repo_path}, the status rule, never moving a card into Ready, never skipping Review). If your earlier brief names lanes that aren't on this board, they're gone: Evidence is now Review, and On main is Shipped with the status "On main (<sha>), rides with next TestFlight." Lane rules: claim with \`${p.repo_path}/scripts/lane_claim.sh <n> ${c.id}\`, hold it only while building or testing, release with \`${p.repo_path}/scripts/lane_release.sh <n>\` before you end the run, and if no lane is READY set the status to "Waiting for lane. …" and end the run (Lanes resumes you when one frees up). What to do now:
+The board is now ${p.lanes.join(" → ")}. Hari's only lane move is Backlog → Ready; his other gates are buttons (mockup Approve/Rework, Review Approve/Rework) and questions, which Lanes answers with your default after ${store.QUESTION_DEFAULT_HOURS} h. Carry on under your original brief's rules (build lanes, build lock, never touching ${p.repo_path}, the status rule, never moving a card into Ready, never skipping Review). If your earlier brief names lanes or steps that differ from this board, this board wins: Evidence is now Review; Approve moves the card to Shipping by itself; you land it there with the status "Landing on main." then "On main (<sha>), waiting for next TestFlight."; and only push_to_testflight.py (its build hook, or \`lanes shipped --build "<version> (<build>)" --sha <sha>\`) moves Shipping → Shipped. Never move a card into Shipping or Shipped yourself, except a no-change close. Lane rules: claim with \`${p.repo_path}/scripts/lane_claim.sh <n> ${c.id}\`, hold it only while building or testing, release with \`${p.repo_path}/scripts/lane_release.sh <n>\` before you end the run, and if no lane is READY set the status to "Waiting for lane. …" and end the run (Lanes resumes you when one frees up). What to do now:
 
 - **A build lane is free** (you were "Waiting for lane"): claim it and continue where you left off.
 - **Moved to Ready:** build it. Triage first if you haven't. New screen or redesign: post the mockup and wait for his Approve (step 2). Otherwise claim a lane, move the card to Building, build, attach evidence, and move it to Review (step 3).
 - **Mockup approved:** build it as approved (step 3). **Mockup rework:** redo the mockup with his comment and ask again with \`--mockup\`.
-- **Approve on your evidence:** land it and ship it (step 4): rebase, build and test once, push to main, hand the lane back, then TestFlight only if nothing else is in flight; either way move it to Shipped with the right status.
+- **Approve on your evidence** (the card is now in Shipping): land it (step 4): status "Landing on main.", rebase, build and test once, push to main, hand the lane back, status "On main (<sha>), waiting for next TestFlight.", then push_to_testflight.py only if nothing else is in flight (its build hook moves the card to Shipped). Don't move the card yourself.
 - **Rework on your evidence:** it's back in Building. His comment says what to change. Claim a lane, cut a fresh branch from your item branch (\`git switch -c <new> <item branch>\`, then rebase on origin/main), fix, re-test, update the evidence, move it back to Review, and end.
 - **Answers (from Hari, or defaults Lanes applied):** apply them. In Backlog: update the triage and stop (don't build). In Ready or Building: continue the build with them.
 - **The answers mean no code change** (he picked "keep as-is" or similar): close it as "Closing without a change" says: \`lanes card update ${c.id} --lane Shipped --status "Closed: no change needed (<why>)."\` and end.
 - **Just a comment:** treat it as his instruction for this card and act on it, within the lane rules (in Backlog, triage only).
+- **Archived** (status "Archived: …"): stop; touch nothing.
 - **Anything else** (for example he moved it to Shipped or back to Backlog): do nothing to the code; log what you saw and end.
 
 End with a short summary of what you did and where things stand.`;
