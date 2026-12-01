@@ -439,3 +439,52 @@ export function readableLog(cardId: number, agentId?: number, max = 300): { agen
   return { agent: a, lines: lines.slice(-max) };
 }
 
+// ---------- build lanes (read-only view: which card holds which lane, and the build lock) ----------
+const BUILD_LOCK_DIR = process.env.LANES_BUILD_LOCK_DIR || join(process.env.HOME ?? "", ".ffft-build-lane");
+const readIn = (dir: string, f: string) => { try { return readFileSync(join(dir, f), "utf8").trim(); } catch { return ""; } };
+
+export function buildLanes(projectRef?: string) {
+  const projects = projectRef ? [store.getProject(projectRef)].filter(Boolean) as store.Project[] : store.listProjects().filter((p) => p.repo_path);
+  const p = projects.find((x) => x.repo_path);
+  if (!p?.repo_path) return { lanes: [], lock: null, queue: [] };
+  const repo = p.repo_path.replace(/\/+$/, "");
+  const parent = join(repo, "..");
+  const base = repo.split("/").pop()!;
+  const nums = new Set<number>();
+  try { for (const n of readdirSync(parent)) { const m = n.match(new RegExp(`^${base}-lane-(\\d+)$`)); if (m) nums.add(Number(m[1])); } } catch {}
+  if (existsSync(CLAIM_DIR)) for (const n of readdirSync(CLAIM_DIR)) { const m = n.match(/^lane-(\d+)\.claim$/); if (m) nums.add(Number(m[1])); }
+  // The build lock: owner, pid, since, what it's running, and "branch …, in <folder>".
+  const lockDir = join(BUILD_LOCK_DIR, "lock");
+  const lock = existsSync(lockDir) ? {
+    owner: readIn(lockDir, "owner").split(" ")[0], pid: Number(readIn(lockDir, "pid")) || null,
+    since: Number(readIn(lockDir, "since")) ? new Date(Number(readIn(lockDir, "since")) * 1000).toISOString() : null,
+    what: readIn(lockDir, "what"), who: readIn(lockDir, "who"),
+  } : null;
+  const lockAlive = !!lock && (!lock.pid || alive(lock.pid));
+  let queue: string[] = [];
+  try { queue = readdirSync(join(BUILD_LOCK_DIR, "queue")).filter((n) => !n.startsWith(".")).sort().map((n) => n.split("-").slice(2).join("-")); } catch {}
+  const lanes = [...nums].sort((a, b) => a - b).map((n) => {
+    const folder = join(parent, `${base}-lane-${n}`);
+    const claimDir = join(CLAIM_DIR, `lane-${n}.claim`);
+    const claimed = existsSync(claimDir);
+    const cardId = claimed ? Number(readIn(claimDir, "card")) || null : null;
+    const card = cardId ? store.getCard(cardId) : null;
+    const since = claimed ? Number(readIn(claimDir, "since")) : 0;
+    let branch = "";
+    if (existsSync(folder)) {
+      const r = Bun.spawnSync(["git", "-C", folder, "branch", "--show-current"], { timeout: 5000 });
+      branch = r.stdout.toString().trim() || "(detached)";
+    }
+    const agent = cardId ? latestForCard(cardId) : null;
+    const holdsLock = !!lock && lockAlive && (lock.who.endsWith(`in ${folder}`) || (!!cardId && new RegExp(`card-?${cardId}$`).test(lock.owner)));
+    return {
+      lane: `lane-${n}`, folder, exists: existsSync(folder), free: !claimed,
+      owner: claimed ? readIn(claimDir, "owner") : null,
+      card: card ? { id: card.id, title: card.title, lane: card.lane, project_key: card.project_key } : cardId ? { id: cardId, title: "(card not found)", lane: null, project_key: p.key } : null,
+      branch, claimed_at: since ? new Date(since * 1000).toISOString() : null,
+      agent_state: agent && ["running", "queued"].includes(agent.state) ? agent.state : null,
+      holds_build_lock: holdsLock,
+    };
+  });
+  return { lanes, lock: lock && lockAlive ? lock : null, queue };
+}

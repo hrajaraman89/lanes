@@ -232,6 +232,7 @@ async function api(req: Request, url: URL): Promise<Response> {
   }
 
   if (p === "/api/waiting" && m === "GET") return json(store.waitingOnHuman(url.searchParams.get("project") ?? undefined));
+  if (p === "/api/build-lanes" && m === "GET") return json(agents.buildLanes(url.searchParams.get("project") ?? undefined));
   if (p === "/api/agents" && m === "GET") return json(agents.listAgents(url.searchParams.has("all")));
   if (p === "/api/agents/status" && m === "GET") return json(agents.runnerStatus());
   if ((r = p.match(/^\/api\/cards\/(\d+)\/agent$/)) && m === "POST") return json(agents.enqueue(Number(r[1]), "manual", actor), 201);

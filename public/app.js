@@ -111,9 +111,42 @@ function renderWaiting() {
   el.querySelector("details").addEventListener("toggle", (e) => store.set("lanes-waiting-collapsed", e.target.open ? null : "1"));
 }
 
+// ---------- build lanes strip (read-only) ----------
+async function loadBuildLanes() {
+  if (!state.project?.repo_path) { $("#buildlanes").hidden = true; return; }
+  state.buildLanes = await api("GET", `/api/build-lanes?project=${encodeURIComponent(state.project.key)}`).catch(() => state.buildLanes);
+  renderBuildLanes();
+}
+function renderBuildLanes() {
+  const el = $("#buildlanes");
+  const b = state.buildLanes;
+  el.hidden = !b?.lanes?.length;
+  if (el.hidden) return;
+  const collapsed = store.get("lanes-buildlanes-collapsed") === "1";
+  const busy = b.lanes.filter((l) => !l.free).length;
+  el.innerHTML = `<details ${collapsed ? "" : "open"}>
+    <summary><span class="wtitle">Build lanes</span><span class="wcount ${busy ? "has" : ""}">${busy}/${b.lanes.length}</span>
+      ${b.lock ? `<span class="bl-lock">build lock: ${esc(b.lock.owner)}${b.lock.since ? ` · ${ago(b.lock.since)}` : ""}</span>` : `<span class="bl-lock">build lock free</span>`}
+      ${b.queue?.length ? `<span class="bl-lock">${b.queue.length} waiting</span>` : ""}</summary>
+    <div class="bl-rows">${b.lanes.map((l) => `<div class="bl-row ${l.free ? "free" : ""}">
+      <span class="bl-name">${esc(l.lane)}</span>
+      ${l.free
+        ? `<span class="bl-free">free</span>${l.branch && l.branch !== "(detached)" ? `<span class="session">${esc(l.branch)}</span>` : ""}`
+        : `${l.card ? `<a class="bl-card" href="#/${encodeURIComponent(l.card.project_key)}/${l.card.id}">#${l.card.id} ${esc(l.card.title)}</a>` : `<span class="bl-card">${esc(l.owner || "claimed")}</span>`}
+           <span class="bl-meta">${l.branch ? `<span class="session">${esc(l.branch)}</span>` : ""}
+           ${l.claimed_at ? `<span>claimed ${ago(l.claimed_at)}</span>` : ""}
+           ${l.agent_state ? `<span class="chip agent">agent ${esc(l.agent_state)}</span>` : `<span class="chip">no agent run</span>`}
+           ${l.holds_build_lock ? `<span class="badge" title="${esc(b.lock?.what || "")}">holds build lock${b.lock?.what ? `: ${esc(b.lock.what.split(" ")[0])}` : ""}</span>` : ""}</span>`}
+    </div>`).join("")}</div>
+  </details>`;
+  el.querySelector("details").addEventListener("toggle", (e) => store.set("lanes-buildlanes-collapsed", e.target.open ? null : "1"));
+}
+setInterval(() => { if (!document.hidden && state.project) loadBuildLanes(); }, 30000);
+
 async function loadBoard() {
   if (!state.project) { renderBoard(); return; }
   loadWaiting();
+  loadBuildLanes();
   state.cards = await api("GET", `/api/cards?project=${encodeURIComponent(state.project.key)}`);
   const saved = store.get(`lanes-lane:${state.project.key}`);
   if (!state.lane || !state.project.lanes.includes(state.lane)) {

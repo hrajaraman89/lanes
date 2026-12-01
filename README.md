@@ -35,6 +35,7 @@ Data lives in `data/` (git-ignored): `data/lanes.db` and uploaded files under `d
 | `LANES_MDNS_NAME` | `lanes` | Bonjour name to advertise (`lanes` → `lanes.local`); empty disables it |
 | `LANES_QUESTION_DEFAULT_HOURS` | `12` | Open questions older than this get their stated default (actor=system); mockup approvals never do |
 | `LANES_QUESTION_CHECK_SEC` | `60` | How often to look for questions past that age |
+| `LANES_BUILD_LOCK_DIR` | `~/.ffft-build-lane` | Build lock shown in the board's "Build lanes" strip |
 
 `bun run dev` restarts on file changes.
 
@@ -68,6 +69,8 @@ Tap a card to open it. The card page shows, in order:
 - activity, with a comment box
 
 The page follows the system light/dark setting and updates live over SSE (the dot in the top right turns green when connected). The newest or most recently moved cards are at the top of each lane.
+
+**Build lanes.** A strip under "Waiting on you" shows each build lane (`<repo>-lane-N`, claims in `~/.ffft-lanes/lane-N.claim`): the card holding it (linked), its branch, claim age, whether that card's agent is running or queued, and whether it holds the build lock right now. A free lane shows "free". It's read-only; `GET /api/build-lanes` returns the same data.
 
 **+ Add (Backlog capture).** The "+ Add" button opens a text box and an "Add photos" button. On iOS that offers Photo Library, Take Photo or Choose File. On desktop you can also paste or drop images. The first line becomes the title. The card lands in the project's Backlog lane with the images shown inline, and a running `lanes wait` wakes with a `backlog_added` event.
 
@@ -319,6 +322,7 @@ Every route is under `/api` and speaks JSON. Requests count as `actor=claude` un
 - `POST /cards/:id/questions` `{text, choices, default, kind: question|mockup}`
 - `POST /questions/:id/answer` `{answer}` (a mockup takes "Approve" or "Rework: <comment>", from Hari only)
 - `POST /cards/:id/approve`, `POST /cards/:id/rework` `{comment}` (Hari only)
+- `GET /build-lanes?project=`
 - `POST /backlog`
 - `POST /import`
 - `GET /events?since=&project=&card=&kind=&actor=human&timeout=<s, max 120>` (long-poll)
