@@ -71,6 +71,7 @@ export function enqueue(cardId: number, reason: string, actor: store.Actor = "sy
   const c = store.getCard(cardId);
   if (!c) throw new store.HttpError(404, `card ${cardId} not found`);
   if (c.archived_at) throw new store.HttpError(409, `card ${cardId} is archived; unarchive it first`);
+  if (c.group_key) throw new store.HttpError(409, `card ${cardId} is in group ${c.group_key}: its owner session (${c.group_session ?? "none set"}) handles it, not a card agent. lanes group remove ${c.group_key} ${cardId} to run one.`);
   const p = store.getProject(c.project_id)!;
   if (!p.repo_path) throw new store.HttpError(400, `project ${p.key} has no repo path`);
   const live = store.db.query("SELECT id FROM agents WHERE card_id = ? AND state IN ('queued','running')").get(cardId);
@@ -107,6 +108,8 @@ export function onHumanAction(e: { card_id: number | null; kind: string; actor: 
   if (!e.card_id || e.actor !== "human" || !kinds.includes(e.kind)) return;
   const c = store.getCard(e.card_id);
   if (!c || c.archived_at) return;
+  // A grouped card has no agent of its own: the group's owner session gets this event through `lanes wait --group`.
+  if (c.group_key) { clearTimeout(answerTimers.get(c.id)); answerTimers.delete(c.id); return; }
   // Answers resume the agent once nothing is left open, or 2 minutes after the last answer (a question can stop
   // mattering, e.g. "if A: …" when he rejected A). Several answers in a row make one run.
   if (e.kind.startsWith("answered")) { clearTimeout(answerTimers.get(c.id)); answerTimers.delete(c.id); }
@@ -146,7 +149,7 @@ function queueResume(cardId: number, uuid: string, reason: string, what: string)
 /** Lanes applied the default to questions left open too long: resume the card's agent once none are left open. */
 export function onDefaultsApplied(cardId: number) {
   const c = store.getCard(cardId);
-  if (!c || c.archived_at || c.open_questions > 0) return;
+  if (!c || c.archived_at || c.group_key || c.open_questions > 0) return;
   const p = store.getProject(c.project_id)!;
   if (!autoEnabled(p)) return;
   const last = store.db.query("SELECT * FROM agents WHERE card_id = ? AND session_uuid IS NOT NULL ORDER BY id DESC LIMIT 1").get(c.id) as Agent | null;
@@ -158,7 +161,7 @@ export function onDefaultsApplied(cardId: number) {
 /** Called for every new human-captured card. */
 export function onCardAdded(cardId: number) {
   const c = store.getCard(cardId);
-  if (!c) return;
+  if (!c || c.group_key) return;
   const p = store.getProject(c.project_id)!;
   if (autoEnabled(p)) enqueue(cardId, "added");
 }
@@ -284,7 +287,7 @@ async function wakeLaneWaiters() {
   const waiting = store.db.query(`
     SELECT c.id, c.project_id, (SELECT MAX(COALESCE(a.ended_at, a.created_at)) FROM agents a WHERE a.card_id = c.id) AS since
     FROM cards c
-    WHERE c.status LIKE 'Waiting for lane%' AND c.archived_at IS NULL
+    WHERE c.status LIKE 'Waiting for lane%' AND c.archived_at IS NULL AND c.group_key IS NULL
       AND EXISTS (SELECT 1 FROM agents a WHERE a.card_id = c.id)
       AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.card_id = c.id AND a.state IN ('queued','running'))
     ORDER BY since`).all() as { id: number; project_id: number; since: string }[];
@@ -337,6 +340,7 @@ function finishInner(a: Agent, state: string, summary: string) {
   if (!card) return;
   store.addCardEvent(a.card_id, "agent_finished", "system", { agent_id: a.id, state, summary: summary.slice(0, 6000) });
   if (card.archived_at) return; // archived by Hari: no retries, keep his "Archived: …" status
+  if (card.group_key) return;    // joined a group: the owner session handles it now
   // An auth failure isn't the card's fault: re-queue it so it runs once the CLI is logged in again.
   if (state === "failed" && /Failed to authenticate|not logged in|Invalid API key|OAuth/i.test(summary)) {
     auth = { ok: false, checkedAt: Date.now(), detail: "The claude CLI isn't logged in. Run `claude auth login` in a terminal; queued cards start once it is." };
@@ -356,18 +360,45 @@ function finishInner(a: Agent, state: string, summary: string) {
  * (the same reaper a finished run goes through). Returns what it did.
  */
 export function onArchived(cardId: number) {
+  return detach(cardId, "Card archived by Hari.", "the card was archived");
+}
+
+/**
+ * The card joined a group: its own agent stops for good (queued runs dropped, a running one stopped, the idle-answer
+ * timer cleared). Its build-lane claim is released only if the card itself holds one; the owner claims its own lane.
+ */
+export function onGrouped(cardId: number, group: string) {
+  const r = detach(cardId, `Card joined group ${group}; its owner session handles it.`, `the card joined group ${group}`);
+  const c = store.getCard(cardId);
+  if (c && (/^Queued for the triage agent|^Agent /.test(c.status) || !c.status))
+    store.updateCard(cardId, { status: `In group ${group}; its owner session handles this card.` }, "system");
+  return r;
+}
+
+function detach(cardId: number, summary: string, why: string) {
   const dequeued = store.db.query("DELETE FROM agents WHERE card_id = ? AND state = 'queued'").run(cardId).changes;
   let stopped = 0;
   for (const a of store.db.query("SELECT * FROM agents WHERE card_id = ? AND state = 'running'").all(cardId) as Agent[]) {
     if (a.pid && alive(a.pid)) { try { process.kill(-a.pid, "SIGTERM"); } catch { try { process.kill(a.pid, "SIGTERM"); } catch {} } }
-    finish(a, "stopped", "Card archived by Hari.");
+    finish(a, "stopped", summary);
     stopped++;
   }
   clearTimeout(answerTimers.get(cardId)); answerTimers.delete(cardId);
   const before = claimedCards().has(String(cardId));
-  reapClaims(cardId, "the card was archived");
+  reapClaims(cardId, why);
   return { dequeued, stopped, released_claim: before && !claimedCards().has(String(cardId)) };
 }
+
+/** Adds cards to a group and stops each newly joined card's own agent (queued or running triage, answer timer). */
+export function joinGroup(key: string, cards: unknown[], actor: store.Actor) {
+  const ids = cards.map(Number).filter((n) => Number.isInteger(n) && n > 0);
+  const { added } = store.addToGroup(key, ids, actor);
+  const agents_stopped = Object.fromEntries(added.map((id) => [id, onGrouped(id, key)]));
+  return { ...store.getGroup(key)!, added, agents_stopped };
+}
+
+/** Test hook: is an idle-answer timer pending for this card? */
+export const hasAnswerTimer = (cardId: number) => answerTimers.has(cardId);
 
 export function stop(cardId: number) {
   const a = latestForCard(cardId);
@@ -420,7 +451,8 @@ export function tick() {
       if (running >= MAX_RUNNING) break;
       // Never two runs on one card (they'd share a session).
       if (store.db.query("SELECT 1 FROM agents WHERE card_id = ? AND state = 'running'").get(a.card_id)) continue;
-      if (store.getCard(a.card_id)?.archived_at) { store.db.query("DELETE FROM agents WHERE id = ?").run(a.id); continue; }
+      const qc = store.getCard(a.card_id);
+      if (qc?.archived_at || qc?.group_key) { store.db.query("DELETE FROM agents WHERE id = ?").run(a.id); continue; }
       start(a);
       running++;
     }

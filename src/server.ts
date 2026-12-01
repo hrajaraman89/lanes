@@ -33,12 +33,12 @@ function withCard(e: store.Event) {
   const c = e.card_id ? store.getCard(e.card_id) : null;
   return {
     ...e,
-    card: c && { id: c.id, key: c.key, repo_path: store.getProject(c.project_id)?.repo_path ?? null, title: c.title, lane: c.lane, project: c.project, project_key: c.project_key, branch: c.branch, session_id: c.session_id, status: c.status, open_questions: c.open_questions },
+    card: c && { id: c.id, key: c.key, repo_path: store.getProject(c.project_id)?.repo_path ?? null, title: c.title, lane: c.lane, project: c.project, project_key: c.project_key, branch: c.branch, session_id: c.session_id, status: c.status, open_questions: c.open_questions, group: c.group_key, group_session: c.group_session },
   };
 }
 
 // ---------- long-poll waiters ----------
-type Filter = { since: number; project?: string; actor?: string; card?: number; kinds?: string[] };
+type Filter = { since: number; project?: string; actor?: string; card?: number; group?: string; kinds?: string[] };
 type Waiter = Filter & { resolve: (ev: store.Event[]) => void };
 const waiters = new Set<Waiter>();
 const sseClients = new Set<ReadableStreamDefaultController>();
@@ -188,7 +188,9 @@ async function api(req: Request, url: URL): Promise<Response> {
     const timeout = Math.min(Number(url.searchParams.get("timeout") ?? 0), 120) * 1000;
     const kinds = url.searchParams.get("kind")?.split(",").map((k) => k.trim()).filter(Boolean);
     const card = Number(url.searchParams.get("card")) || undefined;
-    const f: Filter = { since, project: url.searchParams.get("project") ?? undefined, actor: url.searchParams.get("actor") || undefined, card, kinds };
+    const group = url.searchParams.get("group") || undefined;
+    if (group && !store.getGroup(group)) throw new store.HttpError(404, `group ${group} not found (lanes group list)`);
+    const f: Filter = { since, project: url.searchParams.get("project") ?? undefined, actor: url.searchParams.get("actor") || undefined, card, group, kinds };
     const ev = await waitForEvents(f, timeout, req.signal);
     return json({ since, max_event_id: store.maxEventId(), events: ev.map(withCard) });
   }
@@ -246,6 +248,27 @@ async function api(req: Request, url: URL): Promise<Response> {
         "content-security-policy": "sandbox", // never run anything a file might contain
       },
     });
+  }
+
+  // Card groups: one owner session gets the events of several cards; their own agents never run.
+  if (p === "/api/groups" && m === "GET") return json(store.listGroups(url.searchParams.get("project") ?? undefined));
+  if (p === "/api/groups" && m === "POST") {
+    const b = await body(req);
+    store.createGroup({ key: b.key, project: b.project, title: b.title, session: b.session }, actor);
+    try { return json(agents.joinGroup(String(b.key), b.cards ?? [], actor), 201); }
+    catch (e) { store.deleteGroup(String(b.key), actor); throw e; }
+  }
+  if ((r = p.match(/^\/api\/groups\/([^/]+)$/))) {
+    const key = decodeURIComponent(r[1]);
+    if (m === "GET") { const g = store.getGroup(key); if (!g) throw new store.HttpError(404, `group ${key} not found`); return json(g); }
+    if (m === "PATCH") { const b = await body(req); return json(store.updateGroup(key, { session: b.session, title: b.title }, actor)); }
+    if (m === "DELETE") return json(store.deleteGroup(key, actor));
+  }
+  if ((r = p.match(/^\/api\/groups\/([^/]+)\/cards$/)) && m === "POST") {
+    const key = decodeURIComponent(r[1]);
+    const b = await body(req);
+    if (b.remove?.length) store.removeFromGroup(key, b.remove.map(Number), actor);
+    return json(agents.joinGroup(key, b.add ?? [], actor));
   }
 
   if (p === "/api/waiting" && m === "GET") return json(store.waitingOnHuman(url.searchParams.get("project") ?? undefined));

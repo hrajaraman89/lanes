@@ -124,7 +124,12 @@ lanes import <file.json>              # also: lanes --import <file.json>
 lanes testflight setup <project> --bundle-id com.example.app
 lanes testflight status | poll | off <project>
 
-lanes wait [--project P] [--card ID] [--kind K[,K]] [--since EVENT_ID] [--timeout 3000s]
+lanes group create <key> --project P --session local_x [--title T] [--cards 52,53,54]
+lanes group add|remove <key> <card...>
+lanes group set-session <key> <session>
+lanes group list [--project P] | get <key> | delete <key>
+
+lanes wait [--project P] [--card ID] [--group KEY] [--kind K[,K]] [--since EVENT_ID] [--timeout 3000s]
 ```
 
 `--spec-file -` reads the spec from stdin. `--image` takes several files (`--image a.png b.png`) or can repeat. Lane names are case-insensitive but must be one of the project's lanes (the old names Evidence and On main still resolve to Review and Shipping). Default lanes: **Backlog, Ready, Building, Review, Shipping, Shipped**. Change them per project with `lanes project add ffft --lanes "Backlog,Ready,Building,Done"`.
@@ -272,6 +277,20 @@ Mechanics:
 - **Commands:** `lanes agents` lists runs, and `lanes agent start|stop|log <card>` controls one.
 - **Orchestrator:** a queued card gets the status "Queued for the triage agent.", so an orchestrator following the ffft workflow skips triaging it.
 - **Migration:** `bun scripts/migrate-shipping-lane.ts ffft [--dry-run]` added Shipping: Shipped cards with "On main … rides with next TestFlight" and approved Review cards moved to Shipping. Earlier, `bun scripts/migrate-5-lanes.ts ffft [--dry-run]` moved the old eight/nine-lane board to five lanes (Spec/Design/Decisions → Ready, Evidence → Review, Approved → Review with Approve recorded, On main → Shipped). It writes the DB directly, so it starts no agents.
+
+### Card groups: one worker for several cards
+
+Cards on the same screen or the same files can share one worker. The orchestrator creates the group with the worker's session as owner **before** Hari moves the cards to Ready:
+
+```bash
+lanes group create focus-set-card --project ffft --title "Focus set card" --session local_abc --cards 52,53,54
+```
+
+- **No per-card agent.** Lanes never enqueues or resumes a grouped card's own agent: no build run on the Ready move, no resume on answers, comments, Approve or Rework, no idle-answer timer, no defaults-applied resume, no "lane free" wake-up. Joining a group stops the card's queued or running triage. `lanes agent start` on a grouped card is refused.
+- **The owner gets the events** with `lanes wait --group <key> --since <cursor>` (each event carries `card.group` and `card.group_session`). Lanes has no way to message a session directly, so the owner must be waiting.
+- **Each card stays its own card:** its own questions, evidence, Review and Approve / Rework. Hari's gates don't change. A human move's status reads "Moved to Ready by Hari; group <key> owner notified."
+- **Board:** grouped cards show a ⧉ group chip; **Open session** on a grouped card opens the owner session.
+- `lanes group remove <key> <card>` (or `lanes group delete <key>`) returns cards to normal auto-agent behaviour from the next event on (it doesn't restart triage; `lanes agent start <card>` does). `lanes group set-session` hands a group to another session.
 
 ## One Claude session per card
 

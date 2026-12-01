@@ -109,6 +109,19 @@ addColumn("questions", "kind", "TEXT NOT NULL DEFAULT 'question'"); // question 
 addColumn("questions", "default_answer", "TEXT");    // applied by Lanes after QUESTION_DEFAULT_HOURS
 addColumn("questions", "answered_by", "TEXT");       // human | system (default applied) | claude
 addColumn("cards", "archived_at", "TEXT");           // set when Hari archives a card: hidden from the board, no agent runs
+addColumn("cards", "group_key", "TEXT");             // card_groups.key: one owner session gets this card's events, no per-card agent
+db.exec(`
+CREATE TABLE IF NOT EXISTS card_groups (
+  id INTEGER PRIMARY KEY,
+  key TEXT NOT NULL UNIQUE,
+  project_id INTEGER NOT NULL REFERENCES projects(id),
+  title TEXT NOT NULL DEFAULT '',
+  owner_session TEXT,              -- the owner's local_… session id (and/or CLI uuid)
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS idx_cards_group ON cards(group_key);
+`);
 db.exec(`
 UPDATE projects SET key = name WHERE key IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_key ON projects(key);
@@ -165,14 +178,16 @@ export type Card = {
   lane: string; session_id: string | null; status: string; branch: string | null; source: string | null;
   source_from: string | null; session_requested_at: string | null; position: number; created_at: string; updated_at: string;
   approved_at: string | null; archived_at: string | null; open_questions: number; open_mockups: number; attachment_count: number;
+  group_key: string | null; group_title: string | null; group_session: string | null;
 };
 const CARD_SELECT = `
   SELECT c.*, p.name AS project, p.key AS project_key,
     (SELECT COUNT(*) FROM questions q WHERE q.card_id = c.id AND q.answer IS NULL) AS open_questions,
     (SELECT COUNT(*) FROM questions q WHERE q.card_id = c.id AND q.answer IS NULL AND q.kind = 'mockup') AS open_mockups,
     (SELECT COUNT(*) FROM attachments a WHERE a.card_id = c.id) AS attachment_count,
-    (SELECT state FROM agents g WHERE g.card_id = c.id ORDER BY g.id DESC LIMIT 1) AS agent_state
-  FROM cards c JOIN projects p ON p.id = c.project_id`;
+    (SELECT state FROM agents g WHERE g.card_id = c.id ORDER BY g.id DESC LIMIT 1) AS agent_state,
+    cg.title AS group_title, cg.owner_session AS group_session
+  FROM cards c JOIN projects p ON p.id = c.project_id LEFT JOIN card_groups cg ON cg.key = c.group_key`;
 
 /** Archived cards are left out unless archived: true (then only archived cards). */
 export function listCards(f: { project?: string; lane?: string; archived?: boolean } = {}): Card[] {
@@ -384,6 +399,8 @@ function checkGates(card: Card, p: Project, to: string, status?: string) {
 /** The status a human lane move leaves on the card until its agent writes a fresh one. */
 function movedStatus(card: Card, p: Project, to: string): string {
   const auto = !!(p.meta as any).auto_agent?.enabled;
+  // A grouped card has no agent of its own: the group's owner session gets the move through `lanes wait --group`.
+  if (card.group_key) return `Moved to ${to} by Hari; group ${card.group_key} owner notified.`;
   if (auto && isLane(p, to, "Ready")) return "Moved to Ready by Hari; agent starting.";
   const agent = db.query("SELECT 1 FROM agents WHERE card_id = ? AND session_uuid IS NOT NULL LIMIT 1").get(card.id);
   const resuming = auto && agent && !/^backlog$/i.test(to) && laneIdx(p, to) !== p.lanes.length - 1;
@@ -471,7 +488,7 @@ export function reworkCard(id: number, text: string, actor: Actor) {
   const build = buildLaneOf(p) ?? p.lanes[laneIdx(p, REVIEW) - 1];
   db.transaction(() => {
     db.query("UPDATE cards SET lane = ?, approved_at = NULL, status = ?, position = (SELECT COALESCE(MAX(position), 0) + 1 FROM cards), updated_at = ? WHERE id = ?")
-      .run(build, "Rework requested by Hari; agent resuming.", now(), id);
+      .run(build, card.group_key ? `Rework requested by Hari; group ${card.group_key} owner notified.` : "Rework requested by Hari; agent resuming.", now(), id);
     // The move is recorded as system (it isn't a lane move Hari made); the rework event is his and wakes waiters.
     addEvent(id, "lane_moved", "system", { from: card.lane, to: build, title: card.title, via: "rework" });
     addEvent(id, "rework", actor, { text, from: card.lane, to: build, title: card.title });
@@ -557,7 +574,7 @@ export function sessionLane(p: Project): string {
  */
 function maybeRequestSession(cardId: number, by: Actor, reason: string) {
   const c = getCard(cardId)!;
-  if (c.session_id || c.session_requested_at) return;
+  if (c.session_id || c.session_requested_at || c.group_key) return; // a grouped card's session is the group owner
   const p = getProject(c.project_id)!;
   // With auto-agents on, Lanes runs the card's agent itself; no dispatcher session is needed.
   if ((p.meta as any).auto_agent?.enabled) return;
@@ -600,6 +617,91 @@ export const DEFAULT_PLAYBOOK = `| Lane | What the card's session does | Who mov
 
 Never move a card into Ready or Shipping, never forward out of Review, never Shipping → Shipped (push_to_testflight.py does that when it uploads a build, or \`lanes shipped --build "<version> (<build>)" --sha <sha>\`), and never skip Review for a code change (test-only too); Lanes refuses all of these. A card that needs no change at all closes straight to Shipped with --status "Closed: no change needed (<why>)." Questions go on the card with \`lanes ask <id> "…" --choices "a,b" --default a\`: answering them resumes you, and after ${QUESTION_DEFAULT_HOURS} h unanswered Lanes applies the default. Treat every comment as an instruction for this card.`;
 
+
+// ---------- card groups ----------
+/**
+ * A group is cards (same screen / same files) that one owner session handles: Lanes never starts or resumes a
+ * grouped card's own agent; every human event on it reaches the owner through `lanes wait --group <key>`.
+ * Each card keeps its own questions, evidence, Review and Approve / Rework. Gates are unchanged.
+ */
+export type Group = { id: number; key: string; project_id: number; project_key: string; title: string; owner_session: string | null; created_at: string; updated_at: string; cards: { id: number; title: string; lane: string; status: string }[] };
+
+export function getGroup(key: string): Group | null {
+  const g: any = db.query("SELECT g.*, p.key AS project_key FROM card_groups g JOIN projects p ON p.id = g.project_id WHERE g.key = ?").get(key);
+  if (!g) return null;
+  const cards = db.query("SELECT id, title, lane, status FROM cards WHERE group_key = ? ORDER BY id").all(key) as Group["cards"];
+  return { ...g, cards };
+}
+export function listGroups(projectRef?: string): Group[] {
+  const p = projectRef ? getProject(projectRef) : null;
+  if (projectRef && !p) return [];
+  const keys = (p ? db.query("SELECT key FROM card_groups WHERE project_id = ? ORDER BY id").all(p.id) : db.query("SELECT key FROM card_groups ORDER BY id").all()) as { key: string }[];
+  return keys.map((k) => getGroup(k.key)!);
+}
+const mustGroup = (key: string) => getGroup(key) ?? (() => { throw new HttpError(404, `group ${key} not found (lanes group list)`); })();
+const normSession = (s?: string | null) => (s ?? "").split(/[\s,]+/).filter(Boolean).join(" ") || null;
+
+export function createGroup(input: { key: string; project: string; title?: string; session?: string | null }, actor: Actor) {
+  const key = String(input.key ?? "").trim();
+  if (!/^[A-Za-z0-9][\w.-]{0,63}$/.test(key)) throw new HttpError(400, "group key: letters, digits, . _ - (max 64), e.g. focus-set-card");
+  const p = getProject(input.project ?? "");
+  if (!p) throw new HttpError(404, `project ${input.project} not found`);
+  if (getGroup(key)) throw new HttpError(409, `group ${key} already exists (lanes group add ${key} <card...>)`);
+  db.query("INSERT INTO card_groups (key, project_id, title, owner_session) VALUES (?, ?, ?, ?)").run(key, p.id, input.title ?? "", normSession(input.session));
+  return getGroup(key)!;
+}
+
+/** Puts cards in a group. Returns the ids that joined (the caller stops their own agent runs). */
+export function addToGroup(key: string, ids: number[], actor: Actor): { group: Group; added: number[] } {
+  const g = mustGroup(key);
+  const added: number[] = [];
+  db.transaction(() => {
+    for (const id of ids) {
+      const c = getCard(id);
+      if (!c) throw new HttpError(404, `card ${id} not found`);
+      if (c.project_id !== g.project_id) throw new HttpError(400, `card ${id} is in project ${c.project_key}, group ${key} is in ${g.project_key}`);
+      if (c.group_key === key) continue;
+      if (c.group_key) throw new HttpError(409, `card ${id} is already in group ${c.group_key}; lanes group remove ${c.group_key} ${id} first`);
+      db.query("UPDATE cards SET group_key = ?, updated_at = ? WHERE id = ?").run(key, now(), id);
+      addEvent(id, "grouped", actor, { group: key, title: c.title, owner_session: g.owner_session });
+      added.push(id);
+    }
+  })();
+  return { group: getGroup(key)!, added };
+}
+
+export function removeFromGroup(key: string, ids: number[], actor: Actor) {
+  mustGroup(key);
+  const removed: number[] = [];
+  db.transaction(() => {
+    for (const id of ids) {
+      const c = getCard(id);
+      if (!c || c.group_key !== key) continue;
+      db.query("UPDATE cards SET group_key = NULL, updated_at = ? WHERE id = ?").run(now(), id);
+      addEvent(id, "ungrouped", actor, { group: key, title: c.title });
+      removed.push(id);
+    }
+  })();
+  return { group: getGroup(key)!, removed };
+}
+
+export function updateGroup(key: string, patch: { session?: string | null; title?: string }, actor: Actor) {
+  const g = mustGroup(key);
+  if (patch.session !== undefined) db.query("UPDATE card_groups SET owner_session = ?, updated_at = ? WHERE key = ?").run(normSession(patch.session), now(), key);
+  if (patch.title !== undefined) db.query("UPDATE card_groups SET title = ?, updated_at = ? WHERE key = ?").run(patch.title, now(), key);
+  const after = getGroup(key)!;
+  if (patch.session !== undefined && after.owner_session !== g.owner_session)
+    for (const c of after.cards) addEvent(c.id, "group_owner", actor, { group: key, owner_session: after.owner_session, previous: g.owner_session });
+  return after;
+}
+
+/** Deletes a group; its cards go back to normal (ungrouped). */
+export function deleteGroup(key: string, actor: Actor) {
+  const g = mustGroup(key);
+  removeFromGroup(key, g.cards.map((c) => c.id), actor);
+  db.query("DELETE FROM card_groups WHERE key = ?").run(key);
+  return { deleted: key, ungrouped: g.cards.map((c) => c.id) };
+}
 
 export function deleteCard(id: number) {
   db.query("DELETE FROM cards WHERE id = ?").run(id);
@@ -824,9 +926,11 @@ export function maxEventId(): number {
   return (db.query("SELECT COALESCE(MAX(id), 0) AS m FROM events").get() as any).m;
 }
 
-export function eventsSince(f: { since: number; project?: string; actor?: string; card?: number; kinds?: string[]; limit?: number }): Event[] {
+export function eventsSince(f: { since: number; project?: string; actor?: string; card?: number; group?: string; kinds?: string[]; limit?: number }): Event[] {
   const where = ["e.id > ?"];
   const args: any[] = [f.since];
+  // A group's events: those on cards in it now, plus its own grouped/ungrouped events (payload.group).
+  if (f.group) { where.push("(c.group_key = ? OR json_extract(e.payload, '$.group') = ?)"); args.push(f.group, f.group); }
   if (f.actor) { where.push("e.actor = ?"); args.push(f.actor); }
   if (f.card) { where.push("e.card_id = ?"); args.push(f.card); }
   if (f.kinds?.length) { where.push(`e.kind IN (${f.kinds.map(() => "?").join(",")})`); args.push(...f.kinds); }

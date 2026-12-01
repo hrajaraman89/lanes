@@ -217,13 +217,18 @@ function stateChip(c) {
   return null;
 }
 
+// Grouped cards: one owner session handles them all (no per-card agent).
+function groupChip(c) {
+  return c.group_key ? `<span class="grp" title="Group ${esc(c.group_title || c.group_key)}: its owner session handles this card">⧉ ${esc(c.group_key)}</span>` : "";
+}
+
 function cardHTML(c) {
   const chip = stateChip(c);
   return `<div class="card" data-id="${c.id}" draggable="true">
     <a class="card-link" href="#/${encodeURIComponent(state.project.key)}/${c.id}">
       <div class="t">${esc(c.title)}</div>
       ${c.status ? `<div class="status">${esc(c.status)}</div>` : ""}
-      <div class="meta">${chip ? `<span class="state ${chip[1]}">${esc(chip[0])}</span>` : ""}<span class="mtext">#${c.id} · ${ago(c.updated_at)}</span></div>
+      <div class="meta">${chip ? `<span class="state ${chip[1]}">${esc(chip[0])}</span>` : ""}${groupChip(c)}<span class="mtext">#${c.id} · ${ago(c.updated_at)}</span></div>
     </a>
     <button class="card-menu" data-card-menu="${c.id}" aria-label="Card actions" title="Card actions">⋯</button>
     ${state.menuFor === c.id ? `<div class="card-actions"><button class="btn small" data-archive="${c.id}">Archive…</button><button class="btn small" data-menu-close>Cancel</button></div>` : ""}
@@ -404,7 +409,7 @@ function agentSection(c) {
   return `<section class="block"><h3>Agent</h3><div class="agentbox">
     <div class="d-sub"><span class="chip agent ${esc(a.state)}">${esc(a.state.replace("_", " "))}</span><span>${when}</span>
       <span class="spacer"></span>
-      ${live ? `<button class="btn small" data-agent-stop>Stop</button>` : `<button class="btn small" data-agent-start>Run again</button>`}
+      ${live ? `<button class="btn small" data-agent-stop>Stop</button>` : c.group_key ? "" : `<button class="btn small" data-agent-start>Run again</button>`}
       <button class="btn small" data-agent-log>${state.showLog ? "Hide transcript" : "Transcript"}</button></div>
     ${a.state === "queued" && c.agent_problem ? `<div class="pending" style="margin-top:8px">${esc(c.agent_problem)}</div>` : ""}
     ${a.summary && !live ? `<div class="agent-summary md">${a.summary_html || esc(a.summary)}</div>` : ""}
@@ -430,6 +435,13 @@ function sessionLaneOf(p) {
 }
 
 function sessionControls(sid, c) {
+  // A grouped card's session is the group owner's: "Open session" opens that one.
+  if (c?.group_key) {
+    const note = `<span class="pending">Group <b>${esc(c.group_title || c.group_key)}</b> (${esc(c.group_key)}): its owner session handles this card.</span>`;
+    if (!c.group_session) return `<div class="d-sub" style="margin-top:8px">${note} <span class="pending">No owner session set (lanes group set-session ${esc(c.group_key)} local_…).</span></div>`;
+    sid = c.group_session;
+    return sessionControlsFor(sid, note);
+  }
   if (!sid) {
     if (!c || c.lane === c.lanes[c.lanes.length - 1]) return "";
     const pending = c.session_requested_at
@@ -438,6 +450,10 @@ function sessionControls(sid, c) {
     return `<div class="d-sub" style="margin-top:8px">${pending}
       <button class="btn small ${pending ? "" : "primary"}" data-request-session>${pending ? "Request again" : "Start session"}</button></div>`;
   }
+  return sessionControlsFor(sid, "");
+}
+
+function sessionControlsFor(sid, note) {
   const ids = String(sid).split(/[\s,]+/).filter(Boolean);
   const local = ids.find((x) => /^local_[A-Za-z0-9-]{1,64}$/.test(x));
   const cli = ids.find((x) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(x));
@@ -446,7 +462,7 @@ function sessionControls(sid, c) {
     : cli
       ? `<a class="btn small primary" href="claude://resume?session=${encodeURIComponent(cli)}" title="Imports this terminal session into the Claude app">Open in Claude</a>`
       : `<a class="btn small" href="claude://code/needs-input">Open Claude</a>`;
-  return `<div class="d-sub" style="margin-top:8px">${open}
+  return `<div class="d-sub" style="margin-top:8px">${note}${open}
     <button class="btn small" data-copy="${esc(ids.join(" "))}">Copy id</button>
     <span class="session">${ids.map(esc).join("<br>")}</span></div>`;
 }
@@ -503,7 +519,7 @@ function renderDetail() {
     <div class="d-head"><button class="back" data-close>‹ ${esc(c.project)}</button><span class="spacer"></span>
       ${next ? `<button class="btn small primary" data-move="${esc(next)}">Move to ${esc(next)} →</button>` : ""}</div>
     <h1 id="d-title">${esc(c.title)}</h1>
-    <div class="d-sub"><span class="chip">${esc(c.lane)}</span><span>#${c.id}</span><span>updated ${ago(c.updated_at)}</span>${c.attachments.length ? `<span>· ${c.attachments.length} file${c.attachments.length > 1 ? "s" : ""}</span>` : ""}
+    <div class="d-sub"><span class="chip">${esc(c.lane)}</span>${groupChip(c)}<span>#${c.id}</span><span>updated ${ago(c.updated_at)}</span>${c.attachments.length ? `<span>· ${c.attachments.length} file${c.attachments.length > 1 ? "s" : ""}</span>` : ""}
       ${c.source && c.source !== "import" ? `<span>· via ${esc(c.source)}${c.source_from ? ` from ${esc(c.source_from)}` : ""}</span>` : ""}
       ${c.branch ? `<span class="session">${esc(c.branch)}</span>` : ""}</div>
     ${c.archived_at ? `<section class="yourmove archived-note"><div class="ym-head">Archived <span class="ym-why">${ago(c.archived_at)}</span></div>

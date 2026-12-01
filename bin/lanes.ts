@@ -30,6 +30,15 @@ const HELP = `lanes: read and write the Lanes board (server at ${BASE})
   lanes agent start|stop|log <card>    Run the agent on a card now, stop it, or read its transcript
   lanes list [--project P] [--lane L] [--json]
 
+  lanes group create <key> --project P --session local_x [--title T] [--cards 52,53,54]
+  lanes group add <key> <card...>       lanes group remove <key> <card...>
+  lanes group set-session <key> <session>   lanes group list [--project P] [--json]
+  lanes group get <key> [--json]        lanes group delete <key>   (its cards go back to normal)
+      Cards on the same screen / files, handled by ONE owner session. Lanes never starts or resumes a grouped
+      card's own agent (no triage, no Ready-move build, no answer/comment/Approve/Rework resume); the owner
+      gets every human event on them with \`lanes wait --group <key>\`. Each card keeps its own questions,
+      evidence, Review and Approve. Joining a group stops the card's queued or running triage.
+
   lanes backlog add "text" [--image f.png ...] [--project P] [--from WHO] [--lane Ready]
       Quick capture into Backlog (or another lane). Wakes \`lanes wait\` (kind backlog_added).
   lanes attach <card> <file> [file ...]
@@ -53,11 +62,12 @@ const HELP = `lanes: read and write the Lanes board (server at ${BASE})
       Ask Hari to Approve or Rework the attached HTML mockup (never auto-answered).
   lanes log <card> "note"
 
-  lanes wait [--project P] [--card ID] [--kind K[,K]] [--since EVENT_ID] [--timeout 3000s]
+  lanes wait [--project P] [--card ID] [--group KEY] [--kind K[,K]] [--since EVENT_ID] [--timeout 3000s]
       Blocks until a human event (lane move, answer, comment, capture) arrives after --since,
       prints each pending event as one JSON line, exits 0. Exits 2 on timeout.
       Without --since it only reports events that happen after it starts.
       --card: only that card (what a card's own session runs).
+      --group: only cards in that group (what a group's owner session runs).
       --kind: only these kinds, from anyone (the dispatcher runs --kind needs_session).
 
 Env: LANES_URL (default http://localhost:4747), LANES_TOKEN (if the server sets one).`;
@@ -131,7 +141,18 @@ function printCard(c: any) {
   console.log(`#${c.id}  ${c.project} / ${c.lane}  ${c.title}${q}`);
   if (c.status) console.log(`     status: ${c.status}`);
   if (c.session_id) console.log(`     session: ${c.session_id}`);
+  if (c.group_key) console.log(`     group: ${c.group_key}${c.group_title ? ` (${c.group_title})` : ""}, owner ${c.group_session ?? "(no session set)"}`);
 }
+
+function printGroup(g: any) {
+  console.log(`${g.key}  ${g.project_key}  ${g.title || "(no title)"}  owner ${g.owner_session ?? "(no session set)"}`);
+  for (const c of g.cards) console.log(`     #${c.id}  ${c.lane}  ${c.title}`);
+  if (!g.cards.length) console.log("     (no cards)");
+}
+
+/** "52,53" "#54" "55 56" → [52, 53, 54, 55, 56] */
+const cardIds = (xs: string[]) => xs.flatMap((x) => x.split(",")).map((x) => x.trim().replace(/^#/, "")).filter(Boolean)
+  .map((x) => (/^\d+$/.test(x) ? Number(x) : die(`not a card id: ${x}`)));
 
 function parseDuration(s: string | undefined, dflt: number): number {
   if (!s) return dflt;
@@ -145,6 +166,7 @@ function parseDuration(s: string | undefined, dflt: number): number {
 async function wait(flags: Record<string, string | true>) {
   const project = str(flags.project);
   const card = str(flags.card);
+  const group = str(flags.group);
   const kind = str(flags.kind);
   if (card && !/^\d+$/.test(card)) die("--card must be a card id");
   const deadline = Date.now() + parseDuration(str(flags.timeout), 3000 * 1000);
@@ -161,6 +183,7 @@ async function wait(flags: Record<string, string | true>) {
       const qs = new URLSearchParams({ since: String(since), timeout: String(left) });
       if (kind) qs.set("kind", kind); else qs.set("actor", "human");
       if (card) qs.set("card", card);
+      if (group) qs.set("group", group);
       if (project) qs.set("project", project);
       const ctl = new AbortController();
       const kill = setTimeout(() => ctl.abort(), (left + 15) * 1000);
@@ -295,6 +318,42 @@ switch (cmd) {
       await req("DELETE", `/api/cards/${id}`);
       console.log(`deleted #${id}`);
     } else die("usage: lanes card create|update|get|claim|brief|request-session|delete");
+    break;
+  }
+
+  case "group": {
+    const { pos, flags } = parse(rest);
+    const key = pos[0];
+    const enc = (k: string) => encodeURIComponent(k);
+    const out = (g: any) => (asJson ? console.log(JSON.stringify(g, null, 2)) : printGroup(g));
+    if (sub === "create") {
+      if (!key) die("usage: lanes group create <key> --project P --session local_x [--title T] [--cards 52,53]");
+      const cards = cardIds([...(str(flags.cards) ? [str(flags.cards)!] : []), ...pos.slice(1)]);
+      const g = await req("POST", "/api/groups", { key, project: str(flags.project) ?? die("--project is required"), title: str(flags.title), session: str(flags.session), cards });
+      out(g);
+      for (const [id, r] of Object.entries<any>(g.agents_stopped ?? {})) if (r.dequeued || r.stopped) console.log(`     #${id}: stopped its own agent (${r.dequeued} queued, ${r.stopped} running)`);
+    } else if (sub === "add" || sub === "remove") {
+      if (!key || pos.length < 2) die(`usage: lanes group ${sub} <key> <card...>`);
+      const ids = cardIds(pos.slice(1));
+      const g = await req("POST", `/api/groups/${enc(key)}/cards`, sub === "add" ? { add: ids } : { remove: ids });
+      out(g);
+      for (const [id, r] of Object.entries<any>(g.agents_stopped ?? {})) if (r.dequeued || r.stopped) console.log(`     #${id}: stopped its own agent (${r.dequeued} queued, ${r.stopped} running)`);
+    } else if (sub === "set-session") {
+      if (!key || !pos[1]) die("usage: lanes group set-session <key> <session>");
+      out(await req("PATCH", `/api/groups/${enc(key)}`, { session: pos.slice(1).join(" ") }));
+    } else if (sub === "get") {
+      if (!key) die("usage: lanes group get <key>");
+      out(await req("GET", `/api/groups/${enc(key)}`));
+    } else if (sub === "list" || !sub) {
+      const gs = await req("GET", `/api/groups${str(flags.project) ? `?project=${enc(str(flags.project)!)}` : ""}`);
+      if (asJson) console.log(JSON.stringify(gs, null, 2));
+      else if (!gs.length) console.log("(no groups)");
+      else gs.forEach(printGroup);
+    } else if (sub === "delete") {
+      if (!key) die("usage: lanes group delete <key>");
+      const r = await req("DELETE", `/api/groups/${enc(key)}`);
+      console.log(`deleted group ${r.deleted}; ungrouped ${r.ungrouped.map((i: number) => `#${i}`).join(" ") || "no cards"}`);
+    } else die("usage: lanes group create|add|remove|set-session|list|get|delete");
     break;
   }
 
