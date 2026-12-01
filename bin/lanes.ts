@@ -17,7 +17,11 @@ const HELP = `lanes: read and write the Lanes board (server at ${BASE})
   lanes card create --project P --title T [--lane L] [--spec-file f.md | --spec TEXT]
                     [--session local_x] [--status TEXT] [--json]
   lanes card update <id> [--lane L] [--status TEXT] [--session ID] [--title T] [--branch B]
-                    [--spec-file f.md | --spec TEXT] [--json]
+                    [--spec-file f.md | --spec TEXT] [--start-agent] [--json]
+      Agents move cards Backlog → Ready → Building → Review themselves. Hari's gates stay: Review is left only by
+      his Approve / Rework, a pending mockup blocks Building, a question with no default blocks moving on, and only
+      he archives. A move leaves the status alone unless you pass --status. --start-agent with --lane Ready (auto-
+      agent projects, ungrouped cards only) starts the card's build agent the way Hari's move to Ready does.
   lanes card get <id> [--json]
   lanes card claim <id> [session-id]   Take ownership (defaults to this Claude session's ids)
   lanes card brief <id>                Starting prompt for the card's own session
@@ -25,7 +29,8 @@ const HELP = `lanes: read and write the Lanes board (server at ${BASE})
   lanes card delete <id>
 
   lanes project auto <key> --on|--off  Auto-agents: every new card gets a headless Claude run
-                                       that triages it; Hari's move to Ready starts the build
+                                       that triages it; a move to Ready by Hari (or
+                                       an orchestrator with --start-agent) starts the build
   lanes agents [--all] [--json]        Auto-agent runs (queued, running, recent)
   lanes agent start|stop|log <card>    Run the agent on a card now, stop it, or read its transcript
   lanes list [--project P] [--lane L] [--json]
@@ -278,11 +283,13 @@ switch (cmd) {
       if (str(flags.session)) patch.session_id = flags.session;
       if (str(flags.title)) patch.title = flags.title;
       if (str(flags.branch)) patch.branch = flags.branch;
+      if (flags["start-agent"]) patch.start_agent = true;
       const spec = specFrom(flags);
       if (spec !== undefined) patch.spec = spec;
       if (!Object.keys(patch).length) die("nothing to update");
       const c = await req("PATCH", `/api/cards/${id}`, patch);
       asJson ? console.log(JSON.stringify(c, null, 2)) : printCard(c);
+      if (!asJson && c.agent_start) console.log(c.agent_start.started ? "     agent: build run queued" : `     agent: not started (${c.agent_start.why})`);
     } else if (sub === "get") {
       const id = pos[0] ?? die("usage: lanes card get <id> [--json]");
       const c = await req("GET", `/api/cards/${id}`);

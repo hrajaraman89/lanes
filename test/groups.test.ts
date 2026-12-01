@@ -128,11 +128,19 @@ describe("grouped cards", () => {
     expect(ev.some((e) => e.kind === "lane_moved" && e.payload.to === "Ready")).toBe(true);
   });
 
-  test("Hari's gates are unchanged for grouped cards", () => {
+  test("an orchestrator's Ready move never starts a grouped card's agent, even with --start-agent", async () => {
     const id = card();
     store.createGroup({ key: "g-gates", project: "t", session: "local_owner" }, "claude");
     agents.joinGroup("g-gates", [id], "claude");
-    expect(() => store.updateCard(id, { lane: "Ready" }, "claude")).toThrow(/Hari's move/);
+    const before = runCount(id);
+    store.updateCard(id, { lane: "Ready" }, "claude");
+    expect(agents.onOrchestratorReady(id, "Backlog")).toEqual({ started: false, why: "card is in group g-gates; its owner session builds it" });
+    await flush();
+    expect(runCount(id)).toBe(before);
+    // Review is still left only through Hari's Approve.
+    store.updateCard(id, { lane: "Building" }, "claude");
+    store.updateCard(id, { lane: "Review", status: "No screenshot: test" }, "claude");
+    expect(() => store.updateCard(id, { lane: "Shipping" }, "claude")).toThrow(/Approve/);
   });
 
   test("a card can't be in two groups; set-session changes the owner", () => {
@@ -166,5 +174,62 @@ describe("leaving a group", () => {
     expect(store.deleteGroup("g-del", "claude").ungrouped).toEqual([id]);
     expect(store.getCard(id)!.group_key).toBeNull();
     expect(store.getGroup("g-del")).toBeNull();
+  });
+});
+
+describe("agent lane moves (Hari's gates only where he's needed)", () => {
+  test("an agent may move Backlog → Building; the status is left alone", async () => {
+    const id = card();
+    store.updateCard(id, { status: "Triaged: pointed. Fix the stepper." }, "claude");
+    store.updateCard(id, { lane: "Building" }, "claude");
+    await flush();
+    const c = store.getCard(id)!;
+    expect(c.lane).toBe("Building");
+    expect(c.status).toBe("Triaged: pointed. Fix the stepper.");
+    expect(runs(id)).toEqual([]); // an agent's move starts no agent
+  });
+
+  test("an agent's Ready move starts nothing unless the orchestrator asks (--start-agent)", async () => {
+    const quiet = card(), deliberate = card();
+    store.updateCard(quiet, { lane: "Ready" }, "claude");
+    await flush();
+    expect(runs(quiet)).toEqual([]);
+    expect(store.getCard(quiet)!.status).not.toContain("by Hari");
+    store.updateCard(deliberate, { lane: "Ready" }, "claude");
+    expect(agents.onOrchestratorReady(deliberate, "Backlog")).toEqual({ started: true });
+    expect(runs(deliberate)).toEqual([{ state: "queued", reason: "ready" }]);
+  });
+
+  test("Review → Shipping without Approve is refused; Approve still works", () => {
+    const id = card();
+    store.updateCard(id, { lane: "Building" }, "claude");
+    expect(() => store.updateCard(id, { lane: "Review" }, "claude")).toThrow(/no screenshot/); // evidence gate stays
+    store.updateCard(id, { lane: "Review", status: "No screenshot: test" }, "claude");
+    expect(() => store.updateCard(id, { lane: "Shipping" }, "claude")).toThrow(/Only Hari's Approve|Approve button/);
+    expect(() => store.updateCard(id, { lane: "Shipped" }, "claude")).toThrow(/Approve/);
+    expect(store.approveCard(id, "human").lane).toBe("Shipping");
+  });
+
+  test("a mockup waiting for Approve blocks Building; Ready is fine", () => {
+    const id = card();
+    store.ask(id, "New rest screen", null, "claude", { kind: "mockup" });
+    store.updateCard(id, { lane: "Ready" }, "claude");
+    expect(() => store.updateCard(id, { lane: "Building" }, "claude")).toThrow(/mockup/);
+    const q = store.getCardFull(id)!.questions[0] as any;
+    store.answer(q.id, "Approve", "human");
+    expect(store.updateCard(id, { lane: "Building" }, "claude").lane).toBe("Building");
+  });
+
+  test("a question with no default blocks moving on; one with a default doesn't", () => {
+    const id = card();
+    store.ask(id, "Which color? (default: red)", null, "claude");
+    expect(store.updateCard(id, { lane: "Ready" }, "claude").lane).toBe("Ready");
+    store.ask(id, "Ship it at all?", null, "human"); // Hari's own question, no default
+    expect(() => store.updateCard(id, { lane: "Building" }, "claude")).toThrow(/no default/);
+  });
+
+  test("only Hari archives", () => {
+    const id = card();
+    expect(() => store.archiveCard(id, "dup", "claude")).toThrow(/Only Hari/);
   });
 });

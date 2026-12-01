@@ -138,12 +138,15 @@ lanes wait [--project P] [--card ID] [--group KEY] [--kind K[,K]] [--since EVENT
 
 ### Hari's gates
 
-Hari's only lane move is **Backlog → Ready**; it starts the build. Everything else is the agent's, and Lanes refuses (403) these moves for actor=claude:
-- into Ready, or out of Backlog (except a no-change close);
+Agents move cards: the orchestrator takes a card Backlog → Ready → Building, and the card's worker moves it Building → Review with its evidence. Hari can still move a card to Ready himself. Lanes keeps a gate only where Hari is explicitly needed, and refuses these for actor=claude:
 - forward out of Review (only Hari's **Approve** does that; back to Building is fine);
 - into Shipping (only Approve puts a card there);
 - Shipping → Shipped (only the TestFlight build hook does that, below);
-- Backlog/Ready/Building → Shipped (skipping Review), unless the status starts "Closed:" (a no-change close; any code change, test-only included, goes through Review).
+- Backlog/Ready/Building → Shipped (skipping Review), unless the status starts "Closed:" (a no-change close; any code change, test-only included, goes through Review);
+- into Building or later while a mockup waits for his Approve (no app code before it), and any forward move while a question with no default is open (409);
+- archiving or unarchiving (Hari only), and the Approve / Rework buttons.
+
+An agent's move leaves the card's status alone unless it passes `--status` (Hari's moves set "Moved to <lane> by Hari…"). An agent's move to Ready starts no auto-agent on its own; `lanes card update <id> --lane Ready --start-agent` is the orchestrator's deliberate "build it", which starts the build run like Hari's move does (never for a grouped card).
 
 Moving into Review needs a screenshot attached during this build, or a status starting "No screenshot: <why>". In Review, Hari taps **Approve** (`POST /api/cards/:id/approve`, which moves the card to **Shipping** at once, so an approved card never sits in Review) or **Rework** with a comment (`POST /api/cards/:id/rework {comment}`, which moves it back to Building); only the board (actor=human) may call them.
 
@@ -254,7 +257,7 @@ Turn on with `lanes project auto ffft --on` (needs the project's repo path). Fro
 What a run does (the brief is in `src/brief.ts`, `agentBrief`):
 
 1. **Triage** (read-only). **pointed**: a specific fix or small upgrade inside existing code. **structural**: model or persisted-state changes, contract changes, new screens or flows, redesigns, open product questions, or anything unsure. It retitles the card, logs the verdict and root cause, and may ask questions (each with a default). In Backlog it stops there and builds nothing.
-2. **Hari moves it to Ready** (his only lane move). Lanes resumes the run (or starts one), which claims a build lane (`scripts/lane_claim.sh`) and moves the card to Building itself. If no lane is READY it sets "Waiting for lane" and ends; Lanes resumes it when one frees up.
+2. **It's moved to Ready**, by Hari or by an orchestrator with `--start-agent`. Lanes resumes the run (or starts one), which claims a build lane (`scripts/lane_claim.sh`) and moves the card to Building itself. If no lane is READY it sets "Waiting for lane" and ends; Lanes resumes it when one frees up.
 3. **Building.** A new screen or a redesign first gets an HTML mockup and a `--mockup` question; the run ends until Hari taps Approve or Rework. Pointed fixes skip that. It builds and tests through `./build.sh` / `./run_ui_test.sh`, attaches screenshots of the changed screen, releases the lane, and moves the card to **Review**.
 4. **Review.** Hari taps **Approve** or **Rework** (with a comment).
    - Approve: Lanes moves the card to **Shipping** and resumes the run, which lands it on `main` ("Landing on main." → "On main (<sha>), waiting for next TestFlight.") and runs `push_to_testflight.py` unless another card is mid-landing (Shipping, "Landing on main.") or a push is running (`~/.ffft-lanes/testflight.lock`, which the script takes itself and which `testflight_helpers.py --push-lock-status` reports). Cards in Ready, Building or Review, open questions and other running agents don't block it; the primary checkout must be clean on `main`. The push's build hook moves it (and every other landed Shipping card in the build) to **Shipped**.
@@ -263,7 +266,7 @@ What a run does (the brief is in `src/brief.ts`, `agentBrief`):
 
 If it gets stuck, it commits to its branch, hands the lane back, asks on the card, sets "Blocked: …" and ends.
 
-Lanes resumes the card's own session (`claude -p --resume <session>`) when Hari moves it to Ready, taps Approve or Rework (on the evidence or a mockup), answers its questions, or comments. Answers sent together with the card's single **Send answers** button make one resume right away (blanks stay open); an answer sent on its own resumes once nothing is left open, or 2 minutes after the last answer. A question left open for 12 h gets its default and resumes the run too. **Run again** also continues the same session rather than starting over.
+Lanes resumes the card's own session (`claude -p --resume <session>`) when Hari (or an orchestrator with `--start-agent`) moves it to Ready, taps Approve or Rework (on the evidence or a mockup), answers its questions, or comments. Answers sent together with the card's single **Send answers** button make one resume right away (blanks stay open); an answer sent on its own resumes once nothing is left open, or 2 minutes after the last answer. A question left open for 12 h gets its default and resumes the run too. **Run again** also continues the same session rather than starting over.
 
 A resume waits if the card's previous run is still going. "Waiting on you" on the board lists every card with an open question, a mockup to approve, a "Blocked:" status, a card in Review that Hari hasn't approved, or a Backlog card whose triage is done (ready for him to move to Ready).
 
@@ -329,7 +332,7 @@ Its brief tells it everything:
 
 ### The orchestrator, if you keep one
 
-It runs `lanes wait --project ffft` for project-wide human events. It mainly triages `backlog_added`: read `payload.text`, `Read` each `attachments[].local_path`, then retitle it, ask a question, or leave it with a status note. It never moves a card into Ready; that's Hari's move. Log what you did with `lanes log <card> "…"`; that doesn't wake anyone, because it's actor=claude.
+It runs `lanes wait --project ffft` for project-wide human events. It mainly triages `backlog_added`: read `payload.text`, `Read` each `attachments[].local_path`, then retitle it, ask a question, or leave it with a status note. It moves cards Backlog → Ready → Building when they're due to be built (`--start-agent` if the card's own auto-agent should build it); Hari's gates are Approve / Rework in Review, mockup Approve and questions. Log what you did with `lanes log <card> "…"`; that doesn't wake anyone, because it's actor=claude.
 
 ## API (for scripts)
 

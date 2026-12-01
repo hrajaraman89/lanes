@@ -231,7 +231,7 @@ function resolveLane(p: Project, lane: string): string {
     ?? p.lanes.find((l) => l === LEGACY_LANES[lane.toLowerCase()]);
   if (!hit) {
     const gone = /^(spec|design|decisions|approved)$/i.test(lane)
-      ? ` ${lane} is gone: the board is now ${p.lanes.join(" → ")}. Hari's only move is Backlog → Ready; you work in Building and hand off in Review.`
+      ? ` ${lane} is gone: the board is now ${p.lanes.join(" → ")}. Cards go Backlog → Ready → Building; Hari's gates are Approve / Rework in Review, mockup Approve and questions.`
       : "";
     throw new HttpError(400, `unknown lane "${lane}" for project ${p.name}; lanes: ${p.lanes.join(", ")}.${gone}`);
   }
@@ -251,8 +251,6 @@ export function createCard(input: NewCard, actor: Actor, eventKind: string | nul
   if (!input.project || !input.title) throw new HttpError(400, "project and title are required");
   const p = getProject(input.project) ?? upsertProject(input.project);
   const lane = resolveLane(p, input.lane ?? p.lanes[0]);
-  if (actor === "claude" && input.source !== "import" && isLane(p, lane, "Ready"))
-    throw new HttpError(403, `Only Hari puts cards in Ready. Create card in ${p.lanes[0]} (or Building, for work Hari asked for in chat) instead.`);
   return db.transaction(() => {
     const r: any = db
       .query(
@@ -290,6 +288,7 @@ export function updateCard(
       const lane = resolveLane(p, patch.lane);
       if (lane !== card.lane) {
         if (actor === "claude") checkGates(card, p, lane, patch.status);
+        if (actor === "claude") checkHariGates(card, p, lane);
         if (actor === "claude" && isLane(p, lane, REVIEW)) checkEvidenceGate(card, p, patch.status);
         db.query("UPDATE cards SET lane = ?, position = (SELECT COALESCE(MAX(position), 0) + 1 FROM cards) WHERE id = ?").run(lane, id);
         // Hari's Approve covers the build he reviewed: going back before Review clears it.
@@ -297,6 +296,7 @@ export function updateCard(
         addEvent(id, "lane_moved", actor, { from: card.lane, to: lane, title: card.title });
         // Hari's move makes the old status stale ("Move to Building to start", other cards' states): replace it with a
         // neutral one right away. The card's agent overwrites it when it resumes.
+        // An agent's move leaves the status alone unless it passes one (it owns the card's status).
         if (actor === "human" && patch.status === undefined) patch.status = movedStatus(card, p, lane);
       }
     }
@@ -357,13 +357,13 @@ function checkEvidenceGate(card: Card, p: Project, status?: string) {
 
 // ---------- Hari's gates (enforced for actor=claude) ----------
 /**
- * Backlog → Ready is Hari's only lane move; Review's exit is his Approve button, which moves the card to Shipping
- * itself; Shipping's exit is the TestFlight build hook (`lanes shipped`). For actor=claude:
- * - never into Ready, and never out of Backlog except a no-change close;
- * - never forward out of Review (Approve moves it to Shipping; moving back to Building is fine);
- * - never into Shipping (only Approve puts a card there), never Shipping → Shipped (only the build hook does);
- * - nothing reaches Shipped without passing Review, except a no-change close ("Closed: …" status) from
- *   Backlog, Ready or Building.
+ * Agents (the orchestrator, a card's agent) move cards through the lanes: Backlog → Ready → Building → Review.
+ * Lanes keeps only the gates where Hari is explicitly needed. For actor=claude:
+ * - never forward out of Review (his Approve moves the card to Shipping; moving back to Building is fine);
+ * - never into Shipping (only Approve puts a card there), never Shipping → Shipped (only the TestFlight build hook);
+ * - nothing reaches Shipped without passing Review, except a no-change close ("Closed: …" status);
+ * - into Review only with evidence (checkEvidenceGate), no forward move past an open question without a default,
+ *   and no move into Building or later while a mockup waits for his Approve (checkHariGates).
  * Projects without these lane names aren't gated.
  */
 function checkGates(card: Card, p: Project, to: string, status?: string) {
@@ -373,11 +373,6 @@ function checkGates(card: Card, p: Project, to: string, status?: string) {
   const sh = laneIdx(p, SHIPPING);
   const s = (status ?? card.status ?? "").trim();
   const noChangeClose = to === last && /^closed:/i.test(s);
-  if (isLane(p, to, "Ready"))
-    throw new HttpError(403, `${from} → Ready is Hari's move, the only one he makes. Leave card ${card.id} in ${from} and stop.`);
-  if (isLane(p, from, "Backlog") && !noChangeClose)
-    throw new HttpError(403, `Backlog → ${to}: a card leaves Backlog only when Hari moves it to Ready. Triage it, leave it in Backlog and stop.` +
-      (to === last ? ` (A no-change close may go to ${last} with --status "Closed: no change needed (<why>).")` : ""));
   if (r < 0) return;
   const toIdx = laneIdx(p, to);
   if (from === p.lanes[r] && toIdx > r)
@@ -393,6 +388,18 @@ function checkGates(card: Card, p: Project, to: string, status?: string) {
     throw new HttpError(403, `${from} → ${to} skips ${REVIEW}. Every code change, test-only included, goes to ${REVIEW} with its evidence and waits for Hari's Approve. ` +
       `Only a card closed with no change at all may go straight to ${to}: --status "Closed: no change needed (<why>)."`);
   }
+}
+
+/** Hari's open gates on the card itself: a mockup waiting for his Approve, a question with no default. */
+function checkHariGates(card: Card, p: Project, to: string) {
+  const forward = laneIdx(p, to) > laneIdx(p, card.lane);
+  if (!forward || to === p.lanes[p.lanes.length - 1]) return; // moving back, or a no-change close
+  const build = buildLaneOf(p);
+  if (card.open_mockups && build && laneIdx(p, to) >= laneIdx(p, build))
+    throw new HttpError(409, `card ${card.id} has a mockup waiting for Hari's Approve: no app code until he approves it, so it can't move to ${to} yet. Leave it in ${card.lane} and stop.`);
+  const blocking = db.query("SELECT id, text FROM questions WHERE card_id = ? AND answer IS NULL AND kind = 'question' AND (default_answer IS NULL OR default_answer = '')").all(card.id) as { id: number; text: string }[];
+  if (blocking.length)
+    throw new HttpError(409, `card ${card.id} has ${blocking.length} open question${blocking.length > 1 ? "s" : ""} with no default (Q${blocking.map((q) => q.id).join(", Q")}): it waits for Hari's answer before moving to ${to}. Leave it in ${card.lane} and stop.`);
 }
 
 // ---------- status on Hari's lane moves ----------
@@ -608,14 +615,14 @@ export function claimCard(cardId: number, session: string, actor: Actor) {
 
 export const DEFAULT_PLAYBOOK = `| Lane | What the card's session does | Who moves it on |
 |---|---|---|
-| **Backlog** | Triage, read-only: retitle the card, log the root cause and whether it's pointed or structural, ask any real product/UX questions (each with a default). Build nothing. | **Hari** → Ready (his only lane move) |
-| **Ready** | Hari's go-ahead. Claim a build lane and move the card to Building. | **You** → Building |
+| **Backlog** | Triage, read-only: retitle the card, log the root cause and whether it's pointed or structural, ask any real product/UX questions (each with a default). Build nothing. | **The orchestrator** (or Hari) → Ready |
+| **Ready** | The go-ahead to build (the orchestrator's or Hari's). Claim a build lane and move the card to Building. | **You** → Building |
 | **Building** | New screens or redesigns only: first attach an HTML mockup and \`lanes ask <id> "…" --mockup\`, then wait for Hari's Approve before writing app code. Then build it on a branch per the repo's rules, run the tests, attach screenshots of the changed screen. | **You** → Review with the evidence |
 | **Review** | Your evidence waits for Hari's **Approve** or **Rework** button, nothing else. Approve moves the card to Shipping. Rework moves it back to Building with his comment. | **Hari's buttons** |
 | **Shipping** | Approved. Land it on main (status "Landing on main", then "On main (<sha>), waiting for next TestFlight."). Push TestFlight unless another card is mid-landing or a push is running (cards in Ready/Building/Review don't block it). | **The TestFlight build hook** → Shipped |
 | **Shipped** | In a TestFlight build ("In TestFlight build <version> (<build>).") or closed with no change. | — |
 
-Never move a card into Ready or Shipping, never forward out of Review, never Shipping → Shipped (push_to_testflight.py does that when it uploads a build, or \`lanes shipped --build "<version> (<build>)" --sha <sha>\`), and never skip Review for a code change (test-only too); Lanes refuses all of these. A card that needs no change at all closes straight to Shipped with --status "Closed: no change needed (<why>)." Questions go on the card with \`lanes ask <id> "…" --choices "a,b" --default a\`: answering them resumes you, and after ${QUESTION_DEFAULT_HOURS} h unanswered Lanes applies the default. Treat every comment as an instruction for this card.`;
+Never move a card into Shipping, never forward out of Review, never Shipping → Shipped (push_to_testflight.py does that when it uploads a build, or \`lanes shipped --build "<version> (<build>)" --sha <sha>\`), and never skip Review for a code change (test-only too); Lanes refuses all of these. A card that needs no change at all closes straight to Shipped with --status "Closed: no change needed (<why>)." Questions go on the card with \`lanes ask <id> "…" --choices "a,b" --default a\`: answering them resumes you, and after ${QUESTION_DEFAULT_HOURS} h unanswered Lanes applies the default. Treat every comment as an instruction for this card.`;
 
 
 // ---------- card groups ----------

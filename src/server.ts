@@ -123,7 +123,16 @@ async function api(req: Request, url: URL): Promise<Response> {
         status_html: md(c.status),
       });
     }
-    if (m === "PATCH") return json(store.updateCard(id, await body(req), actor));
+    if (m === "PATCH") {
+      const b = await body(req);
+      const before = store.getCard(id);
+      const { start_agent, ...patch } = b ?? {};
+      const card = store.updateCard(id, patch, actor);
+      // An orchestrator's deliberate move to Ready (--start-agent) starts the build agent like Hari's move would.
+      if (start_agent && actor !== "human" && before && card.lane !== before.lane)
+        return json({ ...card, agent_start: agents.onOrchestratorReady(id, before.lane) });
+      return json(card);
+    }
     if (m === "DELETE") {
       try { agents.stop(id); } catch {}
       store.deleteCard(id);

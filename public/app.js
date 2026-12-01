@@ -500,7 +500,7 @@ function renderDetail() {
 
   const open = c.questions.filter((q) => !q.answer && q.kind !== "mockup");
   const answered = c.questions.filter((q) => q.answer);
-  // Hari's only lane move is Backlog → Ready; everything after that is the agent's (or his buttons).
+  // Hari can still move a Backlog card to Ready himself (the orchestrator usually does); his other gates are buttons.
   const next = c.lane === "Backlog" && c.lanes.includes("Ready") ? "Ready" : null;
   const qHTML = (q) => `<div class="q ${q.answer ? "" : "open"}">
       <div class="qt">${esc(q.text)}</div>

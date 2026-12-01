@@ -36,7 +36,7 @@ Start with cursor ${cursor}. Each line it prints is one event as JSON (lane_move
 ## Keep the card current
 
 - \`lanes card update ${c.id} --status "…"\`: one or two plain sentences on where things stand. Update it whenever that changes. A status describes only this card's own state and next step: never mention other cards or their states (that goes stale), and never say "move to X" once the card is already in X. When Hari moves the card, Lanes replaces the status with "Moved to <lane> by Hari"; write a fresh one as soon as you act on the move.
-- \`lanes card update ${c.id} --lane <Lane>\`: only for the moves the playbook gives to you. Never move a card into Ready (Hari's only move) or into Shipping (his Approve does that), never forward out of Review, never Shipping → Shipped (the TestFlight build hook does that), never skip Review for a code change. Lanes answers those with a 403: do what it says and stop.
+- \`lanes card update ${c.id} --lane <Lane>\`: only for the moves the playbook gives to you. Don't move your own card out of Backlog: the orchestrator or Hari decides when it's built by moving it to Ready. Never move a card into Shipping (Hari's Approve does that), never forward out of Review, never Shipping → Shipped (the TestFlight build hook does that), never skip Review for a code change. Lanes answers those with a 403: do what it says and stop.
 - \`lanes ask ${c.id} "question" --choices "a,b" --default a\`: only real product/UX choices, always with a default. Hari answers from his phone; after ${store.QUESTION_DEFAULT_HOURS} h Lanes applies the default. A mockup to approve: attach the HTML, then \`lanes ask ${c.id} "<what it shows>" --mockup\` (Approve / Rework, never defaulted).
 - \`lanes link add ${c.id} <label> <url>\`, \`lanes attach ${c.id} <file>\`, \`lanes log ${c.id} "note"\`, \`lanes card update ${c.id} --branch <branch> --spec-file <f.md>\`.
 
@@ -79,13 +79,13 @@ Full card: \`lanes card get ${c.id} --json\`.
 # The board: ${p.lanes.join(" → ")}
 
 - **Backlog:** captured. You triage it, read-only, and stop. You never build a card in Backlog.
-- **Ready:** Hari moved it here. That is his go-ahead to build, and his only lane move. You claim a build lane and move the card to Building yourself.
+- **Ready:** The orchestrator (or Hari) moved it here: the go-ahead to build. You claim a build lane and move the card to Building yourself.
 - **Building:** yours. New screens or redesigns get a mockup Hari approves first; everything else goes straight to code.
 - **Review:** your evidence waits for Hari's **Approve** or **Rework** button, nothing else. Approve → Lanes moves the card to Shipping and resumes you. Rework → Lanes moves it back to Building with his comment and resumes you.
 - **Shipping:** approved. You land it on main; then it waits for the next TestFlight build.
 - **Shipped:** in a TestFlight build. push_to_testflight.py moves every landed Shipping card here when it uploads a build. Also where no-change closes go.
 
-Lanes enforces Hari's gates and answers a forbidden move with a 403. You never move a card into Ready or Shipping, never move it forward out of Review, never move it Shipping → Shipped yourself, and never skip Review for a code change (test-only changes too). The one exception: a card that needs no change at all closes straight to Shipped (see "Closing without a change"). When you get a 403, do what it says and stop.
+Lanes enforces Hari's gates and answers a forbidden move with a 403 or 409: Review is left only by his Approve / Rework, a pending mockup blocks Building, a question with no default blocks moving on. You don't move your card out of Backlog (the orchestrator or Hari moves it to Ready), never move a card into Shipping, never move it forward out of Review, never move it Shipping → Shipped yourself, and never skip Review for a code change (test-only changes too). The one exception: a card that needs no change at all closes straight to Shipped (see "Closing without a change"). When you get a 403, do what it says and stop.
 
 # Hard rules
 
@@ -109,7 +109,7 @@ Record it right away:
 For a structural card, also write a short spec (Hari's original text at the top under "Report", then what's involved and the proposed change) to a temp file outside ${repo} and save it with \`lanes card update ${c.id} --spec-file <file>\`.
 Ask any real product/UX questions now (rules above).
 
-${backlog ? `**The card is in Backlog, so stop here.** Build nothing, claim no lane. End the run with a short summary. When Hari moves it to Ready, this session is resumed to build it.` : `The card is already in ${c.lane}, so Hari wants it built: carry on. If you asked questions whose answers change what you'd build, end the run now; you're resumed when they're answered or defaulted.`}
+${backlog ? `**The card is in Backlog, so stop here.** Build nothing, claim no lane. End the run with a short summary. When it's moved to Ready (by the orchestrator or Hari), this session is resumed to build it.` : `The card is already in ${c.lane}, so Hari wants it built: carry on. If you asked questions whose answers change what you'd build, end the run now; you're resumed when they're answered or defaulted.`}
 
 # Step 2: mockup (new screens and redesigns only)
 
@@ -166,7 +166,7 @@ export function resumePrompt(id: number, what: string): string {
 
 The card is now in ${c.lane}${c.approved_at ? " (Hari approved it)" : ""}.${answered ? `\nAnswered questions:\n${answered}` : ""}${open ? `\nStill open:\n${open}` : ""}${comments ? `\nHis latest comments (newest first):\n${comments}` : ""}
 
-The board is now ${p.lanes.join(" → ")}. Hari's only lane move is Backlog → Ready; his other gates are buttons (mockup Approve/Rework, Review Approve/Rework) and questions, which Lanes answers with your default after ${store.QUESTION_DEFAULT_HOURS} h. Carry on under your original brief's rules (build lanes, build lock, never touching ${p.repo_path}, the status rule, never moving a card into Ready, never skipping Review). If your earlier brief names lanes or steps that differ from this board, this board wins: Evidence is now Review; Approve moves the card to Shipping by itself; you land it there with the status "Landing on main." then "On main (<sha>), waiting for next TestFlight."; and only push_to_testflight.py (its build hook, or \`lanes shipped --build "<version> (<build>)" --sha <sha>\`) moves Shipping → Shipped. Never move a card into Shipping or Shipped yourself, except a no-change close. Lane rules: claim with \`${p.repo_path}/scripts/lane_claim.sh <n> ${c.id}\`, hold it only while building or testing, release with \`${p.repo_path}/scripts/lane_release.sh <n>\` before you end the run, and if no lane is READY set the status to "Waiting for lane. …" and end the run (Lanes resumes you when one frees up). What to do now:
+The board is now ${p.lanes.join(" → ")}. The orchestrator (or Hari) moves cards to Ready; Hari's gates are buttons (mockup Approve/Rework, Review Approve/Rework) and questions, which Lanes answers with your default after ${store.QUESTION_DEFAULT_HOURS} h. Carry on under your original brief's rules (build lanes, build lock, never touching ${p.repo_path}, the status rule, never skipping Review). If your earlier brief names lanes or steps that differ from this board, this board wins: Evidence is now Review; Approve moves the card to Shipping by itself; you land it there with the status "Landing on main." then "On main (<sha>), waiting for next TestFlight."; and only push_to_testflight.py (its build hook, or \`lanes shipped --build "<version> (<build>)" --sha <sha>\`) moves Shipping → Shipped. Never move a card into Shipping or Shipped yourself, except a no-change close. Lane rules: claim with \`${p.repo_path}/scripts/lane_claim.sh <n> ${c.id}\`, hold it only while building or testing, release with \`${p.repo_path}/scripts/lane_release.sh <n>\` before you end the run, and if no lane is READY set the status to "Waiting for lane. …" and end the run (Lanes resumes you when one frees up). What to do now:
 
 - **A build lane is free** (you were "Waiting for lane"): claim it and continue where you left off.
 - **Moved to Ready:** build it. Triage first if you haven't. New screen or redesign: post the mockup and wait for his Approve (step 2). Otherwise claim a lane, move the card to Building, build, attach evidence, and move it to Review (step 3).

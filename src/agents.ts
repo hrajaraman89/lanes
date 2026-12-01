@@ -1,5 +1,6 @@
 // Auto-agents: every new card in a project with auto-agents on gets a headless Claude Code run
-// (`claude -p`) in the project's repo. The run triages the card in Backlog; once Hari moves it to Ready it
+// (`claude -p`) in the project's repo. The run triages the card in Backlog; once Hari (or an orchestrator, with
+// --start-agent) moves it to Ready it
 // builds it, hands it to Review, and after his Approve lands and ships it. Runs are detached child processes, so they
 // survive a Lanes restart; Lanes tracks them by pid and reads the outcome from their stream-json log.
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
@@ -106,6 +107,29 @@ const ANSWER_IDLE_MS = Number(process.env.LANES_ANSWER_IDLE_SEC ?? 120) * 1000;
 export function onHumanAction(e: { card_id: number | null; kind: string; actor: string; payload: any }) {
   const kinds = ["lane_moved", "commented", "answered", "answered_idle", "answered_batch", "approved", "rework"];
   if (!e.card_id || e.actor !== "human" || !kinds.includes(e.kind)) return;
+  route(e);
+}
+
+/**
+ * An orchestrator moved a card to Ready and asked for its agent (`lanes card update <id> --lane Ready --start-agent`):
+ * treat it like Hari's move (start the build run, or resume the card's session). Agent moves to Ready don't do this
+ * by themselves, so a card's own agent or a group owner moving cards never spawns extra agents. Grouped cards never
+ * start one. Returns whether a run was queued.
+ */
+export function onOrchestratorReady(cardId: number, from: string): { started: boolean; why?: string } {
+  const c = store.getCard(cardId);
+  if (!c) throw new store.HttpError(404, `card ${cardId} not found`);
+  if (!/^ready$/i.test(c.lane)) return { started: false, why: `card is in ${c.lane}, not Ready` };
+  if (c.group_key) return { started: false, why: `card is in group ${c.group_key}; its owner session builds it` };
+  if (!autoEnabled(store.getProject(c.project_id)!)) return { started: false, why: "auto-agents are off for this project" };
+  const before = store.db.query("SELECT COALESCE(MAX(id), 0) AS m FROM agents WHERE card_id = ?").get(cardId) as { m: number };
+  route({ card_id: cardId, kind: "lane_moved", actor: "claude", payload: { from, to: c.lane } });
+  const after = store.db.query("SELECT COALESCE(MAX(id), 0) AS m FROM agents WHERE card_id = ?").get(cardId) as { m: number };
+  return after.m > before.m ? { started: true } : { started: false, why: "a run is already queued or running" };
+}
+
+function route(e: { card_id: number | null; kind: string; actor: string; payload: any }) {
+  if (!e.card_id) return;
   const c = store.getCard(e.card_id);
   if (!c || c.archived_at) return;
   // A grouped card has no agent of its own: the group's owner session gets this event through `lanes wait --group`.
@@ -129,7 +153,8 @@ export function onHumanAction(e: { card_id: number | null; kind: string; actor: 
     return;
   }
   const mockup = e.kind === "answered" && e.payload?.kind === "mockup";
-  const what = e.kind === "lane_moved" ? (/^ready$/i.test(e.payload.to) ? `he moved it from ${e.payload.from} to Ready: build it.` : `he moved it from ${e.payload.from} to ${e.payload.to}.`)
+  const who = e.actor === "human" ? "he" : "the orchestrator";
+  const what = e.kind === "lane_moved" ? (/^ready$/i.test(e.payload.to) ? `${who} moved it from ${e.payload.from} to Ready: build it.` : `${who} moved it from ${e.payload.from} to ${e.payload.to}.`)
     : e.kind === "approved" ? "he tapped Approve on your evidence: land it and ship it."
     : e.kind === "rework" ? `he tapped Rework on your evidence and it's back in ${e.payload.to}. His comment: "${e.payload.text}"`
     : mockup ? (/^approve/i.test(e.payload.answer) ? "he approved your mockup: build it." : `he asked for mockup changes: "${e.payload.answer}"`)
