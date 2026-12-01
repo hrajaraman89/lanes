@@ -195,7 +195,7 @@ export function getCardFull(id: number) {
     .map(rowToEvent);
   const attachments = listAttachments(id);
   const project = getProject(card.project_id)!;
-  return { ...card, lanes: project.lanes, repo_path: project.repo_path, links, questions, attachments, events, waiting: waitingReasons(card, project) };
+  return { ...card, lanes: project.lanes, repo_path: project.repo_path, links, questions, attachments, events, waiting: waitingReasons(card, project), evidence_since: evidenceSince(id, project) };
 }
 
 function resolveLane(p: Project, lane: string): string {
@@ -251,6 +251,7 @@ export function updateCard(
     if (patch.lane !== undefined) {
       const lane = resolveLane(p, patch.lane);
       if (lane !== card.lane) {
+        if (actor === "claude" && lane.toLowerCase() === "evidence") checkEvidenceGate(card, p, patch.status);
         db.query("UPDATE cards SET lane = ?, position = (SELECT COALESCE(MAX(position), 0) + 1 FROM cards) WHERE id = ?").run(lane, id);
         addEvent(id, "lane_moved", actor, { from: card.lane, to: lane, title: card.title });
       }
@@ -269,6 +270,39 @@ export function updateCard(
     if (patch.lane !== undefined && !opts.fromImport) maybeRequestSession(id, actor, "lane_moved");
     return getCard(id)!;
   })();
+}
+
+// ---------- the Evidence gate ----------
+/** The lane a card is built in before Evidence: "Building" by name, else the lane just before Evidence. */
+function buildLaneOf(p: Project): string | undefined {
+  const i = p.lanes.findIndex((l) => l.toLowerCase() === "evidence");
+  return p.lanes.find((l) => l.toLowerCase() === "building") ?? (i > 0 ? p.lanes[i - 1] : undefined);
+}
+
+/** When the card last entered its build lane: evidence attached after this is the evidence for this build. */
+export function evidenceSince(cardId: number, p: Project): string | null {
+  const build = buildLaneOf(p);
+  if (!build) return null;
+  const r = db.query("SELECT created_at FROM events WHERE card_id = ? AND kind = 'lane_moved' AND json_extract(payload, '$.to') = ? ORDER BY id DESC LIMIT 1")
+    .get(cardId, build) as { created_at: string } | null;
+  return r?.created_at ?? null;
+}
+
+/**
+ * An agent may move a card into Evidence only with a screenshot attached during this build, or with a status
+ * that starts "No screenshot:" and says why (a change with nothing visible to show). Hari's moves aren't gated.
+ */
+function checkEvidenceGate(card: Card, p: Project, status?: string) {
+  const s = (status ?? card.status ?? "").trim();
+  if (/^no screenshot:/i.test(s)) return;
+  const since = evidenceSince(card.id, p) ?? "";
+  const shot = db.query("SELECT 1 FROM attachments WHERE card_id = ? AND mime LIKE 'image/%' AND created_at >= ? LIMIT 1").get(card.id, since);
+  if (shot) return;
+  throw new HttpError(409,
+    `card ${card.id} can't move to Evidence: no screenshot attached since it entered ${buildLaneOf(p) ?? "building"}. ` +
+    `Capture the changed screen with a UI test that saves a PNG, run it with ./run_ui_test.sh, then \`lanes attach ${card.id} <png>\`. ` +
+    `A launch or home screen isn't evidence. If the change has nothing visible, move it with --status "No screenshot: <why>. <what the tests show>". ` +
+    `If you can't capture it, leave it in ${buildLaneOf(p) ?? "building"} with --status "Blocked: <why>".`);
 }
 
 // ---------- waiting on Hari ----------

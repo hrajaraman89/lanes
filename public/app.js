@@ -255,7 +255,9 @@ function yourMove(c) {
   const next = c.lanes[i + 1];
   const keyword = { evidence: "evidence", decisions: "decision", design: "design", spec: "spec" }[lane] || lane;
   const relevant = [...c.links].reverse().filter((l) => l.label.toLowerCase().includes(keyword));
-  const images = c.attachments.filter((a) => a.mime.startsWith("image/")).slice(-4);
+  // In Evidence, only screenshots from this build: the bug report's own screenshot isn't evidence.
+  const since = lane === "evidence" && c.evidence_since ? c.evidence_since : "";
+  const images = c.attachments.filter((a) => a.mime.startsWith("image/") && a.created_at >= since).slice(-4);
   // Mockups, reports and other files Claude attached (newest first): the thing to review.
   const docs = c.attachments.filter((a) => !a.mime.startsWith("image/")).reverse();
   const latest = c.events.find((e) => e.actor !== "human" && (e.kind === "commented" || (e.kind === "updated" && e.payload.status)));
