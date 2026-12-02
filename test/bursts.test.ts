@@ -116,12 +116,14 @@ describe("forward moves during a burst", () => {
     expect(store.updateCard(b.id, { lane: "Ready" }, "claude").lane).toBe("Ready");
   });
 
-  test("Waiting on you: a settling 'no' card isn't listed; after consolidation one left in Backlog is", async () => {
+  test("Waiting on you: a settling card isn't listed; after consolidation only a held one is", async () => {
     const a = await tf(T0, "wait@x");
     triage(a.id, "no");
     const listed = () => store.waitingOnHuman(P).some((c) => c.id === a.id);
     expect(listed()).toBe(false);
     store.finishBurst(a.burst_id!, "skipped", "system");
+    expect(listed()).toBe(false); // Lanes moves it to Ready itself
+    store.updateCard(a.id, { hold: "contradicts another card" }, "claude");
     expect(listed()).toBe(true);
   });
 });

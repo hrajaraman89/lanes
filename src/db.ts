@@ -145,6 +145,8 @@ addColumn("cards", "needs_hari_reason", "TEXT");     // why, one line (shown on 
 addColumn("cards", "needs_hari_by", "TEXT");         // actor that last set needs_hari: human = Hari's call, which an agent can't lower
 addColumn("cards", "submitted_at", "TEXT");          // when the sender sent it: TestFlight's "Sent" time, else created_at
 addColumn("cards", "burst_id", "INTEGER");           // bursts.id: the burst of feedback this Backlog card arrived in
+addColumn("cards", "hold_reason", "TEXT");          // set: Lanes leaves this Backlog card for Hari (a specific pre-build need); NULL: it moves to Ready on its own
+addColumn("cards", "hold_by", "TEXT");              // actor that set the hold: human = Hari's, which an agent can't clear
 db.exec(`
 CREATE TABLE IF NOT EXISTS bursts (
   id INTEGER PRIMARY KEY,
@@ -261,7 +263,7 @@ export type Card = {
   approved_at: string | null; archived_at: string | null; open_questions: number; open_mockups: number; attachment_count: number;
   group_key: string | null; group_title: string | null; group_session: string | null; feedback_resolved: string | null;
   needs_hari: "yes" | "no" | null; needs_hari_reason: string | null; needs_hari_by: Actor | null;
-  submitted_at: string | null; burst_id: number | null; burst_state: string | null; burst_settles_at: string | null;
+  submitted_at: string | null; burst_id: number | null; hold_reason: string | null; hold_by: Actor | null; burst_state: string | null; burst_settles_at: string | null;
   agent_state?: string | null;
 };
 const CARD_SELECT = `
@@ -358,7 +360,7 @@ export function updateCard(
   id: number,
   patch: {
     lane?: string; status?: string; session_id?: string; spec?: string; title?: string; branch?: string; position?: number;
-    needs_hari?: string | null; needs_hari_reason?: string | null;
+    needs_hari?: string | null; needs_hari_reason?: string | null; hold?: string | null;
   },
   actor: Actor,
   opts: { fromImport?: boolean; burstRun?: number | null } = {},
@@ -384,6 +386,15 @@ export function updateCard(
       if (why !== card.needs_hari_reason) {
         db.query("UPDATE cards SET needs_hari_reason = ? WHERE id = ?").run(why, id);
         changed.needs_hari_reason = why;
+      }
+    }
+    if (patch.hold !== undefined) {
+      const why = String(patch.hold ?? "").trim() || null;
+      if (!why && card.hold_by === "human" && actor !== "human")
+        throw new HttpError(403, `Hari held card ${id} ("${card.hold_reason}"): an agent can't release it. Leave it and stop.`);
+      if (why !== card.hold_reason) {
+        db.query("UPDATE cards SET hold_reason = ?, hold_by = ? WHERE id = ?").run(why, why ? actor : null, id);
+        changed.hold = why;
       }
     }
     if (patch.lane !== undefined) {
@@ -1115,10 +1126,31 @@ export function waitingReasons(c: Card & { agent_state?: string | null }, p: Pro
   if (isLane(p, c.lane, REVIEW) && !c.approved_at && !agentBusy && !auto) reasons.push("review: Approve or Rework");
   // A card in a burst that hasn't been consolidated yet isn't his move yet. After consolidation, a "no" card still in
   // Backlog didn't get moved on (the run failed or skipped it), so it's his again.
+  // Otherwise Lanes moves a triaged Backlog card to Ready itself (promoteBacklog): it's his only when held.
   const settling = c.burst_state === "open" || c.burst_state === "consolidating";
-  const movesOnItsOwn = auto && c.burst_state !== "done";
-  if (isLane(p, c.lane, "Backlog") && !agentBusy && !settling && !movesOnItsOwn && triaged(c)) reasons.push("triaged: move to Ready to build");
+  if (isLane(p, c.lane, "Backlog") && !agentBusy && !settling && triaged(c)) {
+    const held = backlogHold(c);
+    if (held) reasons.push(`held: ${held}`);
+    else if (!c.needs_hari) reasons.push("triaged: move to Ready to build");
+  }
   return reasons;
+}
+
+/**
+ * Why a triaged Backlog card stays for Hari instead of moving to Ready on its own (null = it moves). Only specific,
+ * pre-build needs hold a card: an explicit hold (the triage agent's or the consolidation run's, or Hari's), Hari's
+ * own "Hold for me", or an open question with no default. "Needs Hari" alone doesn't: that's his Approve in Review.
+ */
+export function backlogHold(c: Card): string | null {
+  if (c.hold_reason) {
+    // "… waiting on Q12": the hold lifts once that question is answered (by Hari or its default).
+    const q = /waiting on Q(\d+)/i.exec(c.hold_reason);
+    const answered = q && db.query("SELECT 1 FROM questions WHERE id = ? AND answer IS NOT NULL").get(Number(q[1]));
+    if (!answered) return c.hold_reason;
+  }
+  if (c.needs_hari === "yes" && c.needs_hari_by === "human") return c.needs_hari_reason || "Hari: hold for me";
+  const q = db.query("SELECT id FROM questions WHERE card_id = ? AND answer IS NULL AND kind = 'question' AND (default_answer IS NULL OR default_answer = '') LIMIT 1").get(c.id) as { id: number } | null;
+  return q ? `question Q${q.id} has no default` : null;
 }
 
 /** Triage finished on a Backlog card: an agent run ended on it, or a triage status is set (not a placeholder). */
@@ -1194,19 +1226,23 @@ const NEVER_MOVE = `Never move a card into Approved or In Build, never Approved/
  * Backlog → Ready itself and approve it in Review with `lanes card approve` (autoApproveBlocker); 'yes' keeps both of
  * Hari's steps. Shared by the default playbook and the briefs (brief.ts), so a custom playbook still gets them.
  */
-export const NEEDS_HARI_RULES = `**Needs Hari?** Decide it for every card at triage and record it: \`lanes card update <id> --needs-hari no --needs-hari-reason "<why, one line>"\` (or \`--needs-hari yes\`). It is **no** only when ALL of these hold; any doubt → **yes**:
-- the card came from Hari: his own TestFlight feedback, his "+ Add", or an orchestrator acting on his chat. Feedback from any other tester → yes;
-- it's pointed, not structural;
-- the report states the wanted outcome and the fix does exactly that: no product/UX choice, no questions asked;
-- no new screen, redesign or mockup;
-- not a risk area: persisted data, SwiftData models or migrations, backup or sync, purchases/subscriptions, AI prompts or the Cloudflare worker, watch connectivity, anything that deletes user data;
-- the evidence will settle it alone: a screenshot showing the reported symptom fixed, tests green, nothing material untested.
+export const NEEDS_HARI_RULES = `**Two calls at triage, both recorded on the card.**
 
-**No:** if the card arrived in a **burst** (new feedback from one sender within ${SETTLE_MIN} min of the previous card), stop in Backlog after triage anyway: Lanes refuses agent moves out of Backlog until the burst settles (${SETTLE_MIN} min of quiet, a TestFlight poll since, every card triaged). Then one consolidation run merges duplicates, flags contradictions, groups cards on the same screen, and moves the "no" cards to Ready and starts them. A card in no burst (or whose burst is done) you move Backlog → Ready yourself (\`lanes card update <id> --lane Ready\`, no --start-agent: you're already running) and build in the same run. In Review, re-check: if the change grew or the evidence is shaky, set \`--needs-hari yes --needs-hari-reason "<why>"\` and wait for Hari's Approve. Otherwise approve it yourself with \`lanes card approve <id>\` (Lanes checks needs_hari, this build's screenshot or a "No screenshot:" status, and no open question or mockup) and carry on exactly as after his Approve: land it and ship it. **Yes:** as always, stop in Backlog until he (or the orchestrator) moves it to Ready, and wait for his Approve in Review. Once Hari sets yes ("Hold for me" on the card, or a Rework), you can't set it back to no.`;
+**1. Hold? (does anything stop it being built without Hari?)** Almost never. A triaged card moves Backlog → Ready on its own (Lanes moves it once triage and any burst consolidation are done) and gets built. Questions with a default, a mockup to approve, a structural change, a risk area: none of these hold a card. The agent asks the question or posts the mockup while building, and Hari answers when he gets to it. Hold only for a specific reason Hari must settle **before any work**: \`lanes card update <id> --hold "<the specific thing only Hari can decide, one line>"\`. Hold when:
+- the feedback came from another tester, not Hari;
+- two reports contradict each other (the consolidation run asks him);
+- it can't be built until a card that's held (or needs Hari's call) settles: say which;
+- it isn't this project's code (wrong board);
+- the report is too unclear to build anything without asking.
+Hari's own "Hold for me" holds it too. Release your own hold when its reason is gone: \`--hold ""\`.
+
+**2. Needs Hari? (does he approve it in Review, or does it auto-ship?)** \`lanes card update <id> --needs-hari no --needs-hari-reason "<why, one line>"\` (or \`--needs-hari yes\`). It's **no** (auto-ship) when the evidence will settle it without him: it came from Hari (his TestFlight feedback, his "+ Add", or an orchestrator acting on his chat); the report states the wanted outcome and the fix does exactly that; no redesign, new screen or mockup; not a risk area (persisted data, SwiftData models or migrations, backup or sync, purchases/subscriptions, AI prompts or the Cloudflare worker, watch connectivity, anything that deletes user data); and a screenshot plus green tests will show it fixed. Otherwise **yes**: it's still built, and waits for his Approve in Review. Re-decide it as the work goes: once his answers or his mockup Approve settle the open choice, an agent-set yes can become no. A change that grew or shaky evidence makes it yes. Once Hari sets yes ("Hold for me", or a Rework), you can't set it back to no.
+
+**Moving on.** A card in an open **burst** (new feedback from one sender within ${SETTLE_MIN} min of the previous card) stops in Backlog after triage. Lanes refuses agent moves out of Backlog until the burst settles and its consolidation run is done. Otherwise, unless you set a hold, move it Backlog → Ready yourself (\`lanes card update <id> --lane Ready\`, no --start-agent: you're already running) and build it in the same run. If you leave it, Lanes moves it and resumes you. In Review, needs_hari **no**: re-check (did it grow? is the evidence shaky? then set yes and wait), then approve it yourself with \`lanes card approve <id>\` and land and ship it in the same run. Needs_hari **yes**: wait for his Approve.`;
 
 export const DEFAULT_PLAYBOOK = `| Lane | What the card's session does | Who moves it on |
 |---|---|---|
-| **Backlog** | Triage, read-only: retitle the card, log the root cause and whether it's pointed or structural, ask any real product/UX questions (each with a default), and decide **Needs Hari?** (below) with \`lanes card update <id> --needs-hari <yes or no> --needs-hari-reason "<why>"\`. Build nothing while it's yes. | **The orchestrator** (or Hari) → Ready; **you**, when needs_hari is no |
+| **Backlog** | Triage, read-only: retitle the card, log the root cause and whether it's pointed or structural, ask any real product/UX questions (each with a default), and make both calls below: **Hold?** (almost never) and **Needs Hari?** (auto-ship or his Approve). | **You** → Ready (unless held or in an open burst); **Lanes** moves any triaged, unheld card itself |
 | **Ready** | The go-ahead to build (the orchestrator's or Hari's). Claim a build lane and move the card to Building. | **You** → Building |
 | **Building** | New screens or redesigns only: first attach an HTML mockup and \`lanes ask <id> "…" --mockup\`, then wait for Hari's Approve before writing app code. Then build it on a branch per the repo's rules, run the tests, attach screenshots of the changed screen. | **You** → Review with the evidence |
 | **Review** | Your evidence waits for Hari's **Approve** or **Rework** button. Approve moves the card to Approved. Rework moves it back to Building with his comment. Needs Hari = no: re-check it (change grew, evidence shaky → set yes and wait), then \`lanes card approve <id>\` approves it yourself and you carry on as after his Approve. | **Hari's buttons**; **you**, with \`lanes card approve\` when needs_hari is no |
@@ -1543,7 +1579,7 @@ type Listener = (e: Event) => void;
 const listeners = new Set<Listener>();
 export function onEvent(fn: Listener) { listeners.add(fn); return () => listeners.delete(fn); }
 
-function addEvent(cardId: number, kind: string, actor: Actor, payload: unknown): Event {
+export function addEvent(cardId: number, kind: string, actor: Actor, payload: unknown): Event {
   const card = getCard(cardId);
   const r = db
     .query("INSERT INTO events (card_id, project_id, kind, actor, payload) VALUES (?, ?, ?, ?, ?) RETURNING *")

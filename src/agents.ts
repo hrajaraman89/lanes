@@ -6,7 +6,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import * as store from "./db";
-import { agentBrief, consolidationBrief, groupBrief, groupResumePrompt, resumePrompt } from "./brief";
+import { agentBrief, cameFrom, consolidationBrief, groupBrief, groupResumePrompt, resumePrompt } from "./brief";
 
 const MAX_RUNNING = Number(process.env.LANES_AGENT_MAX ?? 4);
 const MAX_HOURS = Number(process.env.LANES_AGENT_MAX_HOURS ?? 8);
@@ -702,6 +702,48 @@ export function reconcileReady(): { cards: number[]; groups: string[] } {
   return started;
 }
 
+/**
+ * Backlog is triage, not a parking spot: once a card is triaged (needs_hari decided), out of any open burst, its agent
+ * idle and nothing holds it (backlogHold: an explicit hold, Hari's "Hold for me", a question with no default), Lanes
+ * moves it to Ready itself, and reconcileReady starts the build. "Needs Hari" alone doesn't keep a card here: that's
+ * his Approve in Review. A group moves only as a whole (every Backlog card in it eligible), so its agent starts once.
+ * Feedback from another tester stays for Hari. Runs every tick before reconcileReady; `POST /api/reconcile` kicks it.
+ */
+export function promoteBacklog(): number[] {
+  const moved: number[] = [];
+  for (const p of store.listProjects()) {
+    if (!autoEnabled(p) || !p.repo_path) continue;
+    const backlog = store.listCards({ project: p.key }).filter((c) => /^backlog$/i.test(c.lane) && !c.archived_at);
+    const why = new Map<number, string | null>(); // card id -> why it stays (null = it moves)
+    for (const c of backlog) {
+      let stay: string | null = null;
+      if (!c.needs_hari) stay = "not triaged";
+      else if (c.burst_id && store.getBurst(c.burst_id)?.state !== "done") stay = "burst settling";
+      else if (/another tester/.test(cameFrom(c))) stay = "another tester";
+      else if (store.db.query("SELECT 1 FROM agents WHERE card_id = ? AND state IN ('queued','running') LIMIT 1").get(c.id)) stay = "agent busy";
+      else stay = store.backlogHold(c);
+      why.set(c.id, stay);
+    }
+    for (const c of backlog) {
+      if (why.get(c.id) !== null) continue;
+      if (c.group_key) {
+        if (store.db.query("SELECT 1 FROM agents WHERE group_key = ? AND state IN ('queued','running') LIMIT 1").get(c.group_key)) continue;
+        const mates = backlog.filter((x) => x.group_key === c.group_key);
+        if (mates.some((x) => why.get(x.id) !== null)) continue;
+      }
+      try {
+        store.updateCard(c.id, { lane: "Ready", status: c.needs_hari === "no"
+          ? "Moved to Ready by Lanes: triaged, nothing holds it; auto-ships."
+          : "Moved to Ready by Lanes: triaged, nothing holds it; Hari approves it in Review." }, "system");
+        store.addEvent(c.id, "promoted", "system", { reason: "triaged, not held" });
+        moved.push(c.id);
+      } catch (e) { console.error(`promote #${c.id}:`, e); }
+    }
+  }
+  if (moved.length) console.log("promote: moved to Ready", moved);
+  return moved;
+}
+
 let ticking = false;
 export function tick() {
   if (ticking) return;
@@ -721,7 +763,8 @@ export function tick() {
     }
     // 2. Resume cards waiting for a build lane once one is READY (async; queues runs for step 3 on a later tick).
     void wakeLaneWaiters();
-    // 2a. Every card or group in Ready with no run since it got there gets one.
+    // 2a. Triaged, unheld Backlog cards move to Ready; then every card or group in Ready with no run since it got there gets one.
+    try { promoteBacklog(); } catch (e) { console.error("promote:", e); }
     try { reconcileReady(); } catch (e) { console.error("reconcile:", e); }
     // 2b. Bursts that settled (time passed, a TestFlight poll since, triage over) get their consolidation run.
     try { checkBursts(); } catch (e) { console.error("bursts:", e); }

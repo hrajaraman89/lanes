@@ -189,11 +189,12 @@ describe("agent lane moves (Hari's gates only where he's needed)", () => {
     expect(runs(id)).toEqual([]); // an agent's move starts no agent
   });
 
-  test("an agent's Ready move starts nothing unless the orchestrator asks (--start-agent)", async () => {
+  test("an agent's Ready move gets one build run (reconcile), --start-agent starts it right away", async () => {
     const quiet = card(), deliberate = card();
     store.updateCard(quiet, { lane: "Ready" }, "claude");
     await flush();
-    expect(runs(quiet)).toEqual([]);
+    agents.reconcileReady();
+    expect(runs(quiet)).toEqual([{ state: "queued", reason: "ready" }]);
     expect(store.getCard(quiet)!.status).not.toContain("by Hari");
     store.updateCard(deliberate, { lane: "Ready" }, "claude");
     expect(agents.onOrchestratorReady(deliberate, "Backlog")).toEqual({ started: true });

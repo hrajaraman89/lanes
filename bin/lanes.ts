@@ -22,7 +22,7 @@ const HELP = `lanes: read and write the Lanes board (server at ${BASE})
                     [--session local_x] [--status TEXT] [--json]
   lanes card update <id> [--lane L] [--status TEXT] [--session ID] [--title T] [--branch B]
                     [--spec-file f.md | --spec TEXT] [--start-agent]
-                    [--needs-hari yes|no] [--needs-hari-reason "<why>"] [--json]
+                    [--needs-hari yes|no] [--needs-hari-reason "<why>"] [--hold "<why>" | --hold ""] [--json]
       Agents move cards Backlog → Ready → Building → Review themselves. Hari's gates stay: Review is left only by
       his Approve / Rework, a pending mockup blocks Building, a question with no default blocks moving on, and only
       he archives. A move leaves the status alone unless you pass --status. --start-agent with --lane Ready (auto-
@@ -180,6 +180,7 @@ function printCard(c: any) {
   const q = c.open_questions ? `  [${c.open_questions} open question${c.open_questions > 1 ? "s" : ""}]` : "";
   console.log(`#${c.id}  ${c.project} / ${c.lane}  ${c.title}${q}`);
   if (c.status) console.log(`     status: ${c.status}`);
+  if (c.hold_reason) console.log(`     held: ${c.hold_reason}${c.hold_by === "human" ? " [by Hari]" : ""}`);
   if (c.needs_hari) console.log(`     needs Hari: ${c.needs_hari}${c.needs_hari_reason ? ` (${c.needs_hari_reason})` : ""}${c.needs_hari_by === "human" ? " [set by Hari]" : ""}`);
   if (c.session_id) console.log(`     session: ${c.session_id}`);
   if (c.group_key) console.log(`     group: ${c.group_key}${c.group_title ? ` (${c.group_title})` : ""}, owner ${c.group_session ?? "(no session set)"}`);
@@ -331,6 +332,7 @@ switch (cmd) {
         patch.needs_hari = v.toLowerCase();
       }
       if (flags["needs-hari-reason"] !== undefined) patch.needs_hari_reason = str(flags["needs-hari-reason"]) ?? "";
+      if (flags.hold !== undefined) patch.hold = str(flags.hold) ?? "";
       const spec = specFrom(flags);
       if (spec !== undefined) patch.spec = spec;
       if (!Object.keys(patch).length) die("nothing to update");

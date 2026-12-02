@@ -52,7 +52,7 @@ Start with cursor ${cursor}. Each line it prints is one event as JSON (lane_move
 ## Keep the card current
 
 - \`lanes card update ${c.id} --status "…"\`: one or two plain sentences on where things stand. Update it whenever that changes. A status describes only this card's own state and next step: never mention other cards or their states (that goes stale), and never say "move to X" once the card is already in X. When Hari moves the card, Lanes replaces the status with "Moved to <lane> by Hari"; write a fresh one as soon as you act on the move.
-- \`lanes card update ${c.id} --lane <Lane>\`: only for the moves the playbook gives to you. Don't move your own card out of Backlog unless needs_hari is no (below): otherwise the orchestrator or Hari decides when it's built by moving it to Ready. Never move a card into Approved (Hari's Approve does that), never forward out of Review, never into In Build or Shipped from Approved/In Build (the TestFlight build hooks do that), never skip Review for a code change. Lanes answers those with a 403: do what it says and stop.
+- \`lanes card update ${c.id} --lane <Lane>\`: only for the moves the playbook gives to you. Move your own card out of Backlog after triage unless you held it (\`--hold\`) or its burst is still open (below); Lanes moves any triaged, unheld card on its own anyway. Never move a card into Approved (Hari's Approve does that), never forward out of Review, never into In Build or Shipped from Approved/In Build (the TestFlight build hooks do that), never skip Review for a code change. Lanes answers those with a 403: do what it says and stop.
 - \`lanes ask ${c.id} "question" --choices "a,b" --default a\`: only real product/UX choices, always with a default. Hari answers from his phone; after ${store.QUESTION_DEFAULT_HOURS} h Lanes applies the default. A mockup to approve: attach the HTML, then \`lanes ask ${c.id} "<what it shows>" --mockup\` (Approve / Rework, never defaulted).
 - \`lanes link add ${c.id} <label> <url>\`, \`lanes attach ${c.id} <file>\`, \`lanes log ${c.id} "note"\`, \`lanes card update ${c.id} --branch <branch> --spec-file <f.md>\`.
 
@@ -100,15 +100,15 @@ Full card: \`lanes card get ${c.id} --json\`.
 
 # The board: ${p.lanes.join(" → ")}
 
-- **Backlog:** captured. You triage it, read-only, and decide Needs Hari. Yes: stop. No: move it to Ready yourself and carry on. You never build a card in Backlog.
-- **Ready:** the go-ahead to build: the orchestrator (or Hari) moved it here, or you did because it doesn't need Hari. You claim a build lane and move the card to Building yourself.
+- **Backlog:** captured. You triage it, read-only, and make the two calls below (Hold? almost never; Needs Hari? = his Approve in Review or auto-ship). Not held: move it to Ready yourself and carry on. You never build a card in Backlog.
+- **Ready:** the go-ahead to build: you, Lanes, the consolidation run, the orchestrator or Hari moved it here. You claim a build lane and move the card to Building yourself.
 - **Building:** yours. New screens or redesigns get a mockup Hari approves first; everything else goes straight to code.
 - **Review:** your evidence waits for Hari's **Approve** or **Rework** button. Approve → Lanes moves the card to Approved and resumes you. Rework → Lanes moves it back to Building with his comment and resumes you. A card that doesn't need Hari (needs_hari no) you approve yourself with \`lanes card approve ${c.id}\` and carry on in the same run.
 - **Approved:** approved (by Hari, or auto-approved because it doesn't need him). You land it on main; then it waits for the next TestFlight build.
 - **In Build:** a TestFlight build containing your landed commit is archiving or uploading. push_to_testflight.py moves every landed Approved card here when the archive starts (\`lanes building\`). Nothing to do.
 - **Shipped:** in an uploaded TestFlight build. push_to_testflight.py moves the build's In Build (and landed Approved) cards here after the upload (\`lanes shipped\`). Also where no-change closes go.
 
-Lanes enforces Hari's gates and answers a forbidden move with a 403 or 409: Review is left only by his Approve / Rework, a pending mockup blocks Building, a question with no default blocks moving on. You don't move your card out of Backlog unless needs_hari is no (otherwise the orchestrator or Hari moves it to Ready), never move a card into Approved or In Build (only Approve does, yours via \`lanes card approve\` when needs_hari is no), never move it forward out of Review, never move it from Approved/In Build to Shipped yourself, and never skip Review for a code change (test-only changes too). The one exception: a card that needs no change at all closes straight to Shipped (see "Closing without a change"). When you get a 403, do what it says and stop.
+Lanes enforces Hari's gates and answers a forbidden move with a 403 or 409: Review is left only by his Approve / Rework, a pending mockup blocks Building, a question with no default blocks moving on. You don't move your card out of Backlog while it's held or its burst is open, never move a card into Approved or In Build (only Approve does, yours via \`lanes card approve\` when needs_hari is no), never move it forward out of Review, never move it from Approved/In Build to Shipped yourself, and never skip Review for a code change (test-only changes too). The one exception: a card that needs no change at all closes straight to Shipped (see "Closing without a change"). When you get a 403, do what it says and stop.
 
 # Hard rules
 
@@ -136,7 +136,7 @@ Record it right away (Lanes refuses a "no" after Hari set yes; keep his yes):
 For a structural card, also write a short spec (Hari's original text at the top under "Report", then what's involved and the proposed change) to a temp file outside ${repo} and save it with \`lanes card update ${c.id} --spec-file <file>\`.
 Ask any real product/UX questions now (rules above).
 
-${held ? `**The card is in Backlog and arrived in burst ${burst!.id}** (${burst!.cards.map((x) => "#" + x).join(", ")} from ${burst!.source}, settling until ${burst!.settles_at} or later if more arrives). **Stop here whatever needs_hari says:** build nothing, claim no lane, don't move it (Lanes answers a move with 409 "burst open … consolidation pending"). End the run with a short summary. When the burst settles, a consolidation run merges duplicates, groups related cards and moves the "no" cards on; this session is resumed if the card is built on its own.` : backlog ? `**The card is in Backlog.** If needs_hari is **yes**, stop here: build nothing, claim no lane, end the run with a short summary; when it's moved to Ready (by the orchestrator or Hari), this session is resumed to build it. If needs_hari is **no**, move it yourself and keep going in this run: \`lanes card update ${c.id} --lane Ready --status "Doesn't need Hari: building it now."\` (no --start-agent: you're the running agent), then Step 3.` : `The card is already in ${c.lane}, so Hari wants it built: carry on. If you asked questions whose answers change what you'd build, end the run now; you're resumed when they're answered or defaulted.`}
+${held ? `**The card is in Backlog and arrived in burst ${burst!.id}** (${burst!.cards.map((x) => "#" + x).join(", ")} from ${burst!.source}, settling until ${burst!.settles_at} or later if more arrives). **Stop here whatever needs_hari says:** build nothing, claim no lane, don't move it (Lanes answers a move with 409 "burst open … consolidation pending"). End the run with a short summary. When the burst settles, a consolidation run merges duplicates, groups related cards and moves every card it doesn't hold to Ready; this session is resumed if the card is built on its own.` : backlog ? `**The card is in Backlog.** If you held it (a specific thing only Hari can settle before any work), stop here: build nothing, claim no lane, end the run with a short summary; you're resumed once it's released and in Ready. Otherwise move it yourself and keep going in this run, whatever needs_hari says (yes only means Hari approves it in Review): \`lanes card update ${c.id} --lane Ready --status "Triaged: building it now."\` (no --start-agent: you're the running agent), then Step 3.` : `The card is already in ${c.lane}, so Hari wants it built: carry on. If you asked questions whose answers change what you'd build, end the run now; you're resumed when they're answered or defaulted.`}
 
 # Step 2: mockup (new screens and redesigns only)
 
@@ -256,7 +256,7 @@ Read docs-for-md/workflow.md and AGENTS.md first, then the area docs you need. L
 
 # Steps
 
-1. **Scope.** Cards in Backlog aren't yours to build yet (Hari or the consolidation run moves them to Ready); build the cards in Ready, Building or Review (rework). A card with no triage yet: triage it read-only first (pointed or structural; needs Hari per the rules below) and log it with \`lanes log <id> "Triage: …"\`.
+1. **Scope.** Cards in Backlog aren't yours to build yet (Lanes moves them to Ready once they're triaged and nothing holds them); build the cards in Ready, Building or Review (rework). A card with no triage yet: triage it read-only first (pointed or structural; needs Hari per the rules below) and log it with \`lanes log <id> "Triage: …"\`.
 2. **Mockups** (only a card with a new screen or a redesign): attach an HTML mockup to that card, \`lanes ask <id> "…" --mockup\`, and build the other cards meanwhile; that card waits for Hari's Approve.
 3. **Lane.** \`${repo}/scripts/lane_ready.sh\`, claim a READY lane. None READY: set each card you'd build to \`--status "Waiting for lane. …"\` and end the run; Lanes resumes you when one frees up. Then \`cd <lane> && git fetch -q origin main && git switch -c item/lanes-${anchor}-${g.key} origin/main\` (or switch to it to continue). Move each card you're building to Building: \`lanes card update <id> --lane Building --status "Building in lane-<n> (group ${g.key})." --branch item/lanes-${anchor}-${g.key}\`.
 4. **Build and evidence, per card.** Fix each card, run its targeted tests, and capture **that card's** changed screen in the state its report was about with a UI test that saves a PNG (\`ffftUITests/InsightsContextScreenshotTests.swift\` is the pattern); Read each PNG, then \`lanes attach <id> <png>\` on the card it proves. Log per card what changed, tests red → green, and what's untested. A change with nothing visible: \`--status "No screenshot: <why>. On device, check: …"\`.
@@ -323,23 +323,32 @@ Lanes copies the duplicate's attachments and spec to the kept card ("Merged from
 
 Two reports asking for opposite things (e.g. "tapping the title should show the menu like always" vs "remove the duplicate large title") need Hari. Ask once, on the newer card:
 \`lanes ask <newer> "<the two asks side by side, and what each choice means>" --choices "the later report wins,the earlier report wins" --default "the later report wins"\`
-Then set both cards to need him: \`lanes card update <id> --needs-hari yes --needs-hari-reason "Contradicts #<other>: asked Hari (Q<id>)"\` on each.
+Then hold both until he answers or the default applies: \`lanes card update <id> --needs-hari yes --needs-hari-reason "Contradicts #<other>: asked Hari (Q<id>)" --hold "Contradicts #<other>: waiting on Q<id>"\` on each. Lanes releases a hold that ends "waiting on Q<id>" once that question is answered or defaulted.
 
 # 3. Groups
 
-Cluster the remaining Backlog cards (the burst's, plus other Backlog cards that belong with them) by screen and files: cards that change the same screen or the same files go together. Cap a group at about 5 pointed cards, or 1 structural card plus up to 2 pointed ones; split anything bigger by file. A single card stays ungrouped. Don't regroup cards that are already in a group or past Backlog. For each cluster:
+Cluster the remaining Backlog cards (the burst's, plus other Backlog cards that belong with them) so each group is one session's worth of work on one branch, one build lane and one TestFlight. A group lands only when **every** card in it is approved, so how you mix cards decides what waits on Hari:
+- **Auto-ship and needs-Hari cards never share a group,** even on the same screen. Otherwise one card waiting for his Approve holds back every auto-ship card with it. Put same-file auto-ship cards in their own group (the group agent lands them first; the needs-Hari group rebases after).
+- **The one exception is a real dependency:** the auto-ship card can't be built until the needs-Hari card's choice is made (the same lines change both ways, or its fix assumes his answer). Put it in that needs-Hari card's group and log why. It waits for him; that's intended.
+- **Pack auto-ship cards together.** Pointed auto-ship cards can share a group across nearby screens (up to about 5) when the files don't clash. That's one lane, one build and one TestFlight instead of five. Don't pack structural work: 1 structural card plus up to 2 pointed ones at most.
+- **Needs-Hari cards** group by screen and files: about 5 pointed, or 1 structural plus up to 2 pointed. A redesign or a card with a mockup stays on its own, so its wait doesn't block the rest.
+- A single card stays ungrouped. Don't regroup cards that are already in a group or past Backlog. Use judgment where the rules don't settle it, and log the reason.
+For each cluster:
 \`lanes group create <short-key> --project ${p.key} --title "<screen: what>" --cards <a>,<b>,…\`
 (no --session: a Lanes group agent will own it).
 
-# 4. Fan-out
+# 4. Fan-out: everything moves unless something specific holds it
 
-First, any burst card whose needs_hari isn't set (triaged before the rule existed, or triage skipped it): decide it now with the Needs Hari rules and record it (\`lanes card update <id> --needs-hari no|yes --needs-hari-reason "<why>"\`) before moving anything. Every card you move on must have needs_hari no recorded.
+First, any burst card whose needs_hari isn't set: decide it now with the rules below and record it (\`lanes card update <id> --needs-hari no|yes --needs-hari-reason "<why>"\`).
 
-- A group whose cards all have needs_hari no: move each card to Ready (\`lanes card update <id> --lane Ready --status "Consolidated into group <key>; the group agent builds it."\`), then \`lanes group start <key>\`.
-- A group with any card that needs Hari: leave all its cards in Backlog (status "Consolidated into group <key>; waits for Hari's move to Ready."). When Hari moves them to Ready, the group agent starts.
-- An ungrouped card with needs_hari no: \`lanes card update <id> --lane Ready --start-agent --status "Consolidated: building on its own."\` (its own agent resumes and builds it).
-- An ungrouped card that needs Hari (or whose needs_hari isn't set): leave it in Backlog, as today.
-- Never move a card that needs Hari, and never touch cards past Backlog except as a merge target.
+${store.NEEDS_HARI_RULES}
+
+Then hold only the cards that need Hari **before any work** (\`lanes card update <id> --hold "<the specific thing>"\`): another tester's feedback, a contradiction you asked about, a dependency on a held card, the wrong board, or a report too unclear to build. Questions with defaults, mockups, structural work and needs_hari yes are **not** holds: those cards build now and wait for him later, at the point he's actually needed.
+
+- Every group with no held card: move each card to Ready (\`lanes card update <id> --lane Ready --status "Consolidated into group <key>; the group agent builds it."\`), then \`lanes group start <key>\`.
+- A group with a held card: leave all its cards in Backlog (status "Consolidated into group <key>; held: <reason>."). Lanes moves the group once the hold is released.
+- Every ungrouped card that isn't held: \`lanes card update <id> --lane Ready --start-agent --status "Consolidated: building on its own."\`.
+- Never touch cards past Backlog except as a merge target. Anything you leave unheld in Backlog, Lanes moves to Ready on its own after you finish.
 
 # Finish
 

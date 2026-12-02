@@ -134,13 +134,16 @@ describe("needs_hari writes", () => {
 describe("Waiting on you", () => {
   const waiting = (id: number) => store.waitingOnHuman(P).find((c) => c.id === id)?.reasons ?? [];
 
-  test("a triaged Backlog card is listed only when it needs Hari", () => {
+  test("a triaged Backlog card is listed only when something holds it (Lanes moves the rest)", () => {
     const yes = store.createCard({ project: P, title: "triaged yes" }, "human").id;
     const no = store.createCard({ project: P, title: "triaged no" }, "human").id;
+    const held = store.createCard({ project: P, title: "triaged held" }, "human").id;
     store.updateCard(yes, { status: "Triaged: structural. New screen.", needs_hari: "yes" }, "claude");
     store.updateCard(no, { status: "Triaged: pointed. Fix the numeral width.", needs_hari: "no" }, "claude");
-    expect(waiting(yes)).toEqual(["triaged: move to Ready to build"]);
+    store.updateCard(held, { status: "Triaged: pointed.", needs_hari: "yes", hold: "another tester's feedback" }, "claude");
+    expect(waiting(yes)).toEqual([]);
     expect(waiting(no)).toEqual([]);
+    expect(waiting(held)).toEqual(["held: another tester's feedback"]);
   });
 
   test("a Review card is listed unless it's needs_hari 'no'; Hold for me puts it back", async () => {
