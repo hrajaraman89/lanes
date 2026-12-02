@@ -48,10 +48,13 @@ const HELP = `lanes: read and write the Lanes board (server at ${BASE})
       Quick capture into Backlog (or another lane). Wakes \`lanes wait\` (kind backlog_added).
   lanes attach <card> <file> [file ...]
 
+  lanes building --build "2.22.0 (31)" [--sha COMMIT] [--project ffft]
+      The TestFlight hook before the archive/upload: every Approved card whose "On main (<sha>)" commit is in
+      COMMIT moves to In Build ("In TestFlight build 2.22.0 (31), uploading."). push_to_testflight.py runs it.
   lanes shipped --build "2.22.0 (31)" [--sha COMMIT] [--project ffft]
-      The TestFlight build hook: every Shipping card whose "On main (<sha>)" commit is in that build moves to
-      Shipped ("In TestFlight build 2.22.0 (31)."). push_to_testflight.py runs it after each upload; run it by
-      hand only if that step failed. Without --sha it uses the build's tag (v2.22.0-31).
+      The TestFlight hook after the upload: every In Build or Approved card whose landed commit is in that build
+      moves to Shipped ("In TestFlight build 2.22.0 (31)."). push_to_testflight.py runs it after each upload; run
+      it by hand only if that step failed. Without --sha either hook uses the build's tag (v2.22.0-31).
 
   lanes testflight setup <project> --bundle-id com.example.app
   lanes testflight status | poll [--since ISO|--days N] | off <project>
@@ -436,16 +439,18 @@ switch (cmd) {
     break;
   }
 
+  case "building":
   case "shipped": {
     const { flags } = parse(process.argv.slice(3));
-    const build = str(flags.build) ?? die('usage: lanes shipped --build "2.22.0 (31)" [--sha COMMIT] [--project ffft]');
+    const build = str(flags.build) ?? die(`usage: lanes ${cmd} --build "2.22.0 (31)" [--sha COMMIT] [--project ffft]`);
     const project = str(flags.project) ?? process.env.LANES_DEFAULT_PROJECT ?? "ffft";
-    const r = await req("POST", `/api/projects/${encodeURIComponent(project)}/shipped`, { build, sha: str(flags.sha) });
+    const r = await req("POST", `/api/projects/${encodeURIComponent(project)}/${cmd}`, { build, sha: str(flags.sha) });
     if (asJson) { console.log(JSON.stringify(r, null, 2)); break; }
+    const to = cmd === "building" ? "In Build" : "Shipped";
     console.log(`${r.project}: build ${r.build} (${r.build_sha.slice(0, 9)})`);
-    for (const c of r.moved) console.log(`  #${c.id}  Shipping → Shipped  ${c.title}`);
-    for (const c of r.kept) console.log(`  #${c.id}  stays in Shipping: ${c.why}  ${c.title}`);
-    if (!r.moved.length && !r.kept.length) console.log("  no cards in Shipping");
+    for (const c of r.moved) console.log(`  #${c.id}  ${c.from} → ${to}  ${c.title}`);
+    for (const c of r.kept) console.log(`  #${c.id}  stays in ${c.lane}: ${c.why}  ${c.title}`);
+    if (!r.moved.length && !r.kept.length) console.log(`  no cards in ${cmd === "building" ? "Approved" : "Approved or In Build"}`);
     break;
   }
 

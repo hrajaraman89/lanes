@@ -91,7 +91,11 @@ async function api(req: Request, url: URL): Promise<Response> {
     const meta = b.build_lanes !== undefined ? { ...(existing?.meta ?? {}), build_lanes: Number(b.build_lanes) || undefined } as any : undefined;
     return json(store.upsertProject(b.key ?? b.name, b.repo_path, b.lanes, { name: b.display_name, playbook: b.playbook, session_lane: b.session_lane, meta }));
   }
-  // The TestFlight build hook: push_to_testflight.py (or `lanes shipped`) calls it after an upload.
+  // The TestFlight build hooks: push_to_testflight.py calls `building` before the archive/upload, `shipped` after it.
+  if ((r = p.match(/^\/api\/projects\/([^/]+)\/building$/)) && m === "POST") {
+    const b = await body(req);
+    return json(store.markBuilding(decodeURIComponent(r[1]), String(b.build ?? ""), b.sha ?? null));
+  }
   if ((r = p.match(/^\/api\/projects\/([^/]+)\/shipped$/)) && m === "POST") {
     const b = await body(req);
     return json(store.markShipped(decodeURIComponent(r[1]), String(b.build ?? ""), b.sha ?? null));

@@ -204,7 +204,8 @@ function stateChip(c) {
   if (qs > 0) return [`Question · ${qs}`, "you"];
   if (/^Blocked:/i.test(s)) return ["Blocked", "warn"];
   if (lane === "review" && !c.approved_at && !busy) return ["Waiting on you", "you"];
-  if (lane === "shipping") return /^On main \(/i.test(s) ? ["On main · next TestFlight", "ok"] : ["Approved · landing", "agent"];
+  if (lane === "approved" || lane === "shipping") return /^On main \(/i.test(s) ? ["On main · next TestFlight", "ok"] : /^Ready to land/i.test(s) ? ["Ready to land", "agent"] : ["Approved · landing", "agent"];
+  if (lane === "in build") return ["Uploading to TestFlight", "agent"];
   if (lane === "shipped") return /^Closed:/i.test(s) ? ["Closed", "muted"] : /^In TestFlight/i.test(s) ? ["In TestFlight", "ok"] : null;
   if (c.agent_state === "queued") return ["Queued", "agent"];
   if (c.agent_state === "running") {
@@ -474,6 +475,7 @@ const KIND_TEXT = {
   approved: () => `<b>approved</b> the evidence`,
   archived: (p) => `<b>archived</b> the card${p.reason ? `: ${esc(p.reason)}` : ""}`,
   unarchived: (p) => `<b>unarchived</b> it to ${esc(p.to)}`,
+  in_build: (p) => `put it in TestFlight build <b>${esc(p.build)}</b> (uploading)`,
   shipped: (p) => `included it in TestFlight build <b>${esc(p.build)}</b>`,
   rework: (p) => `asked for <b>rework</b>:<span class="txt">${esc(p.text)}</span>`,
   migrated: (p) => `moved to the five-lane board: ${esc(p.from)} → <b>${esc(p.to)}</b>`,
@@ -710,7 +712,7 @@ $("#sheet").addEventListener("click", async (e) => {
   if (t.closest("[data-unarchive-card]")) { await api("POST", `/api/cards/${state.card.id}/unarchive`, {}); toast("Back in Backlog"); return refresh(state.card.id); }
   if (t.closest("[data-approve]")) {
     await api("POST", `/api/cards/${state.card.id}/approve`, {});
-    toast("Approved; moved to Shipping");
+    toast("Approved; moved to Approved, landing next");
     return refresh(state.card.id);
   }
   if (t.closest("[data-rework]")) {

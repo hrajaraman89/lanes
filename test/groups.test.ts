@@ -200,14 +200,20 @@ describe("agent lane moves (Hari's gates only where he's needed)", () => {
     expect(runs(deliberate)).toEqual([{ state: "queued", reason: "ready" }]);
   });
 
-  test("Review → Shipping without Approve is refused; Approve still works", () => {
+  test("Review → Approved without Approve is refused; Approve still works", () => {
     const id = card();
     store.updateCard(id, { lane: "Building" }, "claude");
     expect(() => store.updateCard(id, { lane: "Review" }, "claude")).toThrow(/no screenshot/); // evidence gate stays
     store.updateCard(id, { lane: "Review", status: "No screenshot: test" }, "claude");
-    expect(() => store.updateCard(id, { lane: "Shipping" }, "claude")).toThrow(/Only Hari's Approve|Approve button/);
+    expect(() => store.updateCard(id, { lane: "Approved" }, "claude")).toThrow(/Only Hari's Approve|Approve button/);
+    expect(() => store.updateCard(id, { lane: "Shipping" }, "claude")).toThrow(/Only Hari's Approve|Approve button/); // old name resolves to Approved
+    expect(() => store.updateCard(id, { lane: "In Build" }, "claude")).toThrow(/Approve/);
     expect(() => store.updateCard(id, { lane: "Shipped" }, "claude")).toThrow(/Approve/);
-    expect(store.approveCard(id, "human").lane).toBe("Shipping");
+    expect(store.approveCard(id, "human").lane).toBe("Approved");
+    // Landed: still only the TestFlight build hooks move it on.
+    store.updateCard(id, { status: "On main (abc1234), waiting for next TestFlight." }, "claude");
+    expect(() => store.updateCard(id, { lane: "In Build" }, "claude")).toThrow(/build hook/);
+    expect(() => store.updateCard(id, { lane: "Shipped" }, "claude")).toThrow(/TestFlight build/);
   });
 
   test("a mockup waiting for Approve blocks Building; Ready is fine", () => {
