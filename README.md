@@ -308,6 +308,8 @@ What a run does (the brief is in `src/brief.ts`, `agentBrief`):
 
 If it gets stuck, it commits to its branch, hands the lane back, asks on the card, sets "Blocked: …" and ends.
 
+**Ready always starts a build.** Every tick, any card (or Lanes-owned group) in Ready with no run since it entered Ready gets one, however it got there: Hari's move, an agent's or orchestrator's move, created straight into Ready, or a missed event across a restart. One start per entry into Ready, so a run that ends with the card still in Ready isn't looped. `POST /api/reconcile` runs the check now. `--start-agent` is no longer needed for this.
+
 Lanes resumes the card's own session (`claude -p --resume <session>`) when Hari (or an orchestrator with `--start-agent`) moves it to Ready, taps Approve or Rework (on the evidence or a mockup), answers its questions, or comments. Answers sent together with the card's single **Send answers** button make one resume right away (blanks stay open); an answer sent on its own resumes once nothing is left open, or 2 minutes after the last answer. A question left open for 12 h gets its default and resumes the run too. **Run again** also continues the same session rather than starting over.
 
 A resume waits if the card's previous run is still going. "Waiting on you" on the board lists every card with an open question, a mockup to approve, a "Blocked:" status, a card in Review that Hari hasn't approved, or a Backlog card whose triage is done (ready for him to move to Ready). Cards with needs_hari no are left out of the last two: they move to Ready and get approved on their own. Backlog cards whose burst is still settling or consolidating are left out too; once it's done, a "no" card still in Backlog is listed again.

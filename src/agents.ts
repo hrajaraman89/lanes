@@ -663,6 +663,45 @@ function authOk(): boolean {
 }
 export const runnerStatus = () => ({ cli: CLAUDE, logged_in: auth.ok, problem: auth.detail || null, max_running: MAX_RUNNING, max_hours: MAX_HOURS });
 
+/** When the card last entered Ready: its latest move there, or its creation if it was created there. */
+function enteredReadyAt(cardId: number, createdAt: string): string {
+  const r = store.db.query(`SELECT created_at FROM events WHERE card_id = ? AND kind = 'lane_moved' AND lower(json_extract(payload, '$.to')) = 'ready' ORDER BY id DESC LIMIT 1`).get(cardId) as { created_at: string } | null;
+  return r?.created_at ?? createdAt;
+}
+
+/**
+ * Ready means "build it". Every card that reaches Ready gets exactly one build start per entry into Ready, however it
+ * got there (Hari's move, an agent's or orchestrator's move, created straight into Ready, a consolidation, a missed
+ * event or a Lanes restart). A card or group that already had a run since it entered Ready is left alone, so this
+ * never loops on a run that ended with the card still in Ready. Runs on every tick; `POST /api/reconcile` kicks it.
+ */
+export function reconcileReady(): { cards: number[]; groups: string[] } {
+  const started = { cards: [] as number[], groups: [] as string[] };
+  for (const p of store.listProjects()) {
+    if (!autoEnabled(p) || !p.repo_path) continue;
+    const ready = store.listCards({ project: p.key }).filter((c) => /^ready$/i.test(c.lane) && !c.archived_at);
+    const groups = new Map<string, string>(); // group key -> latest Ready entry among its cards
+    for (const c of ready) {
+      const at = enteredReadyAt(c.id, c.created_at);
+      if (c.group_key) {
+        if (store.groupLanesOwned(c.group_key) && (!groups.has(c.group_key) || at > groups.get(c.group_key)!)) groups.set(c.group_key, at);
+        continue;
+      }
+      if (c.open_mockups > 0) continue;
+      const since = store.db.query("SELECT 1 FROM agents WHERE card_id = ? AND (state IN ('queued','running') OR created_at >= ?) LIMIT 1").get(c.id, at);
+      if (since) continue;
+      try { if (onOrchestratorReady(c.id, "Ready").started) started.cards.push(c.id); } catch (e) { console.error(`reconcile #${c.id}:`, e); }
+    }
+    for (const [key, at] of groups) {
+      const since = store.db.query("SELECT 1 FROM agents WHERE group_key = ? AND (state IN ('queued','running') OR created_at >= ?) LIMIT 1").get(key, at);
+      if (since) continue;
+      try { enqueueGroup(key, "ready"); started.groups.push(key); } catch (e) { console.error(`reconcile group ${key}:`, e); }
+    }
+  }
+  if (started.cards.length || started.groups.length) console.log("reconcile: started", started);
+  return started;
+}
+
 let ticking = false;
 export function tick() {
   if (ticking) return;
@@ -682,6 +721,8 @@ export function tick() {
     }
     // 2. Resume cards waiting for a build lane once one is READY (async; queues runs for step 3 on a later tick).
     void wakeLaneWaiters();
+    // 2a. Every card or group in Ready with no run since it got there gets one.
+    try { reconcileReady(); } catch (e) { console.error("reconcile:", e); }
     // 2b. Bursts that settled (time passed, a TestFlight poll since, triage over) get their consolidation run.
     try { checkBursts(); } catch (e) { console.error("bursts:", e); }
     // 3. Start queued runs up to the limit.

@@ -169,6 +169,7 @@ async function api(req: Request, url: URL): Promise<Response> {
   }
   // Hari's buttons on a card in Review. Rework is his alone. Approve from an agent (actor=claude) is the auto-approve
   // of a card that doesn't need Hari (needs_hari 'no', evidence, nothing open); approveCard refuses anything else.
+  if (p === "/api/reconcile" && m === "POST") return json(agents.reconcileReady());
   if ((r = p.match(/^\/api\/cards\/(\d+)\/(approve|rework)$/)) && m === "POST") {
     const id = Number(r[1]);
     if (r[2] === "approve") return json(store.approveCard(id, actor));
