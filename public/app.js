@@ -145,10 +145,110 @@ function renderBuildLanes() {
 }
 setInterval(() => { if (!document.hidden && state.project) loadBuildLanes(); }, 30000);
 
+// ---------- TestFlight push strip (read-only): stages, elapsed, locks, history ----------
+const TF_STAGE = {
+  bump: "Version bump", "waiting-for-build-lane": "Waiting for build lane", archive: "Archiving",
+  export: "Exporting", upload: "Uploading", processing: "Processing at Apple", ready: "Ready", failed: "Failed",
+};
+function fmtDur(sec) {
+  if (sec == null) return "";
+  sec = Math.max(0, Math.round(sec));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60), s = sec % 60;
+  if (m < 60) return s ? `${m}m${s}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  return `${h}h${m % 60 ? (m % 60) + "m" : ""}`;
+}
+function fmtBytes(n) {
+  if (n == null) return "";
+  const u = ["B", "KB", "MB", "GB"]; let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return `${n.toFixed(i ? 1 : 0)}${u[i]}`;
+}
+const secsSince = (iso) => (iso ? (Date.now() - new Date(iso).getTime()) / 1000 : null);
+function curStageSecs(push) {
+  const e = push.stages?.[push.stages.length - 1];
+  return secsSince(e ? e.at : push.updated_at);
+}
+function pushTotalSecs(h) {
+  const end = h.done_at ? new Date(h.done_at) : new Date(h.updated_at);
+  return (end - new Date(h.started_at)) / 1000;
+}
+function uploadDur(h) {
+  const i = (h.stages || []).findIndex((e) => e.stage === "upload");
+  if (i < 0) return null;
+  const n = h.stages[i + 1];
+  const end = n ? new Date(n.at) : (h.done_at ? new Date(h.done_at) : null);
+  return end ? (end - new Date(h.stages[i].at)) / 1000 : null;
+}
+// altool/fastlane doesn't print live upload progress, so unless the script reported real bytes/percent the meter
+// is elapsed vs the median of recent uploads. Returns {pct, label, src} or null when not uploading.
+function uploadMeter(push, medianSec) {
+  if (!push || push.stage !== "upload") return null;
+  const elapsed = curStageSecs(push);
+  const up = push.upload;
+  if (up && typeof up.percent === "number") return { pct: Math.min(100, up.percent), label: `${Math.round(up.percent)}%`, src: up.source || "altool" };
+  if (up && up.bytes && up.total) return { pct: Math.min(100, (up.bytes / up.total) * 100), label: `${fmtBytes(up.bytes)} / ${fmtBytes(up.total)}`, src: "bytes" };
+  if (medianSec) return { pct: Math.min(95, (elapsed / medianSec) * 100), label: `${fmtDur(elapsed)} / ~${fmtDur(medianSec)}`, src: "elapsed vs median" };
+  return { pct: null, label: fmtDur(elapsed), src: "elapsed" };
+}
+function tfStageShort(push) {
+  const base = TF_STAGE[push.stage] || push.stage;
+  if (push.stage === "upload") { const m = uploadMeter(push, state.testflight?.median_upload_sec); return `Uploading · ${m ? m.label : fmtDur(curStageSecs(push))}`; }
+  if (push.stage === "processing") return "Processing at Apple";
+  if (["bump", "waiting-for-build-lane", "archive", "export"].includes(push.stage)) return `${base} · ${fmtDur(curStageSecs(push))}`;
+  return base;
+}
+function renderStages(push) {
+  return (push.stages || []).map((e, i) => {
+    const next = push.stages[i + 1];
+    const end = next ? new Date(next.at).getTime() : (push.done_at ? new Date(push.done_at).getTime() : Date.now());
+    const secs = Math.max(0, (end - new Date(e.at).getTime()) / 1000);
+    const isCur = i === push.stages.length - 1 && !push.done_at;
+    return `<span class="tf-stage ${isCur ? "cur" : "done"} ${e.stage === "failed" ? "fail" : ""}">${esc(TF_STAGE[e.stage] || e.stage)} <small>${fmtDur(secs)}</small></span>`;
+  }).join('<span class="tf-arrow">→</span>');
+}
+
+async function loadTestflight() {
+  if (!state.project?.repo_path) { $("#testflight").hidden = true; return; }
+  state.testflight = await api("GET", `/api/testflight/push?project=${encodeURIComponent(state.project.key)}`).catch(() => state.testflight);
+  renderTestflight();
+}
+function renderTestflight() {
+  const el = $("#testflight");
+  const tf = state.testflight;
+  const cur = tf?.current;
+  el.hidden = !cur && !(tf?.history?.length);
+  if (el.hidden) return;
+  const collapsed = store.get("lanes-testflight-collapsed") === "1";
+  const active = cur && !cur.done_at;
+  const stageLabel = cur ? (TF_STAGE[cur.stage] || cur.stage) : "";
+  const stateClass = !cur ? "" : cur.stage === "failed" ? "warn" : cur.stage === "ready" ? "ok" : active ? "agent" : "";
+  const meter = cur ? uploadMeter(cur, tf.median_upload_sec) : null;
+  const locks = [
+    tf.push_lock ? `<span class="bl-lock">push lock: pid ${esc(tf.push_lock.pid)}</span>` : "",
+    tf.build_lock ? `<span class="bl-lock" title="${esc(tf.build_lock.what || "")}">build lock: ${esc(tf.build_lock.owner)}</span>` : "",
+  ].filter(Boolean).join("");
+  el.innerHTML = `<details ${collapsed ? "" : "open"}>
+    <summary><span class="wtitle">TestFlight push</span>
+      ${cur ? `<span class="tf-build">${esc(cur.build)}</span><span class="state ${stateClass}">${esc(stageLabel)}${active && cur.stage !== "processing" ? ` · ${fmtDur(curStageSecs(cur))}` : ""}</span>` : `<span class="wcount">no push yet</span>`}
+      ${locks}</summary>
+    ${cur ? `<div class="tf-body">
+      <div class="tf-meta">${cur.started_by ? `<span>by ${esc(cur.started_by)}</span>` : ""}<span>started ${ago(cur.started_at)}</span>${cur.processing_state ? `<span class="chip">${esc(cur.processing_state)}</span>` : ""}${cur.error ? `<span class="badge warn">${esc(cur.error)}</span>` : cur.detail ? `<span class="tf-detail">${esc(cur.detail)}</span>` : ""}</div>
+      ${meter ? `${meter.pct != null ? `<div class="tf-bar"><div class="tf-bar-fill" style="width:${meter.pct.toFixed(0)}%"></div></div>` : ""}<div class="tf-meter-label">Upload ${esc(meter.label)} <span class="tf-src">(${esc(meter.src)})</span></div>` : ""}
+      <div class="tf-stages">${renderStages(cur)}</div>
+    </div>` : ""}
+    ${tf.history?.length ? `<div class="tf-history"><div class="tf-hhead">Recent pushes</div>${tf.history.map((h) => `<div class="tf-hrow"><span class="tf-build">${esc(h.build)}</span><span class="state ${h.ok ? "ok" : "warn"}">${esc(h.ok ? "ready" : TF_STAGE[h.stage] || h.stage)}</span><span class="tf-hdur">${fmtDur(pushTotalSecs(h))}${uploadDur(h) != null ? ` · upload ${fmtDur(uploadDur(h))}` : ""}</span><span class="mtext">${ago(h.started_at)}</span></div>`).join("")}</div>` : ""}
+  </details>`;
+  el.querySelector("details").addEventListener("toggle", (e) => store.set("lanes-testflight-collapsed", e.target.open ? null : "1"));
+}
+setInterval(() => { if (!document.hidden && state.project) loadTestflight(); }, 10000);
+
 async function loadBoard() {
   if (!state.project) { renderBoard(); return; }
   loadWaiting();
   loadBuildLanes();
+  loadTestflight();
   [state.cards, state.archived] = await Promise.all([
     api("GET", `/api/cards?project=${encodeURIComponent(state.project.key)}`),
     api("GET", `/api/cards?archived&project=${encodeURIComponent(state.project.key)}`).catch(() => state.archived || []),
@@ -211,7 +311,12 @@ function stateChip(c) {
   if (lane === "backlog" && c.burst_state === "consolidating") return ["Consolidating", "agent"];
   if (lane === "review" && !c.approved_at && !busy) return c.needs_hari === "no" ? ["Auto-approving", "agent"] : ["Waiting on you", "you"];
   if (lane === "approved" || lane === "shipping") return /^On main \(/i.test(s) ? ["On main · next TestFlight", "ok"] : /^Ready to land/i.test(s) ? ["Ready to land", "agent"] : ["Approved · landing", "agent"];
-  if (lane === "in build") return ["Uploading to TestFlight", "agent"];
+  if (lane === "in build") {
+    const tf = state.testflight?.current;
+    if (tf && !tf.done_at) return [tfStageShort(tf), tf.stage === "failed" ? "warn" : "agent"];
+    if (tf && tf.stage === "failed") return ["Push failed", "warn"];
+    return ["Uploading to TestFlight", "agent"];
+  }
   if (lane === "shipped" && c.feedback_resolved) return [`Resolved in TestFlight ${c.feedback_resolved}`, "ok"];
   if (lane === "shipped") return /^Closed:/i.test(s) ? ["Closed", "muted"] : /^In TestFlight/i.test(s) ? ["In TestFlight", "ok"] : null;
   if (c.agent_state === "queued") return ["Queued", "agent"];

@@ -842,3 +842,16 @@ export function buildLanes(projectRef?: string) {
   });
   return { lanes, count, stray, lock: lock && lockAlive ? lock : null, queue };
 }
+
+// The TestFlight push lock (scripts/testflight_helpers.py): one push at a time on this Mac. Just a pid.
+const PUSH_LOCK_DIR = process.env.LANES_PUSH_LOCK_DIR || join(process.env.HOME ?? "", ".ffft-lanes", "testflight.lock");
+
+/** The live holder of the TestFlight push lock, or null (a dead holder's lock doesn't count). */
+export function pushLock(): { pid: number | null; since: string | null } | null {
+  if (!existsSync(PUSH_LOCK_DIR)) return null;
+  const pid = Number(readIn(PUSH_LOCK_DIR, "pid")) || null;
+  if (pid && !alive(pid)) return null;
+  let since: string | null = null;
+  try { since = new Date(statSync(PUSH_LOCK_DIR).mtimeMs).toISOString(); } catch {}
+  return { pid, since };
+}

@@ -746,6 +746,120 @@ export function markShipped(projectRef: string, build: string, sha?: string | nu
   return r;
 }
 
+// ---------- TestFlight push stages (the live status strip) ----------
+//
+// A push to TestFlight moves through stages: bump → waiting-for-build-lane → archive → export →
+// upload → processing (at Apple) → ready | failed. scripts/push_to_testflight.py reports each one
+// with `lanes testflight stage` (best-effort; a Lanes failure never fails the push), and after the
+// upload the Lanes server polls App Store Connect for the build's processingState (→ ready/failed).
+// The current push and the last PUSH_HISTORY_MAX are kept in the project's meta.push and shown on the
+// board's TestFlight strip. This is push *status*; the Approved → In Build → Shipped card moves are
+// the separate `building`/`shipped` hooks above.
+
+export const PUSH_STAGES = ["bump", "waiting-for-build-lane", "archive", "export", "upload", "processing", "ready", "failed"] as const;
+export type PushStage = (typeof PUSH_STAGES)[number];
+const PUSH_TERMINAL = new Set<PushStage>(["ready", "failed"]);
+const PUSH_HISTORY_MAX = 10;
+
+export type PushUpload = { percent?: number | null; bytes?: number | null; total?: number | null; eta_sec?: number | null; source?: string | null };
+export type PushStageEntry = { stage: PushStage; at: string; detail?: string | null };
+export type PushRecord = {
+  id: string;
+  build: string;
+  started_at: string;
+  updated_at: string;
+  started_by?: string | null;
+  stage: PushStage;
+  detail?: string | null;
+  error?: string | null;
+  stages: PushStageEntry[];
+  upload?: PushUpload | null;
+  processing_state?: string | null;
+  done_at?: string | null;
+  ok?: boolean | null;
+};
+export type PushState = { current: PushRecord | null; history: PushRecord[] };
+
+function pushMeta(p: Project): PushState {
+  const m = (p.meta as any).push;
+  return { current: m?.current ?? null, history: Array.isArray(m?.history) ? m.history : [] };
+}
+
+/** Re-read the project so a concurrent meta write (e.g. testflight settings) isn't clobbered, then save push state. */
+function savePush(p: Project, st: PushState) {
+  const fresh = getProject(p.id)!;
+  upsertProject(fresh.key, undefined, undefined, { meta: { ...fresh.meta, push: st } as any });
+}
+
+export function pushState(projectRef: string): PushState {
+  const p = getProject(projectRef);
+  if (!p) throw new HttpError(404, `project ${projectRef} not found`);
+  return pushMeta(p);
+}
+
+/**
+ * Records a stage of the current TestFlight push for a project (idempotent-friendly: the same stage
+ * reported twice just refreshes its detail/upload). A build label different from the current push
+ * retires that push into history and starts a fresh one. `ready`/`failed` mark the push done.
+ */
+export function recordStage(
+  projectRef: string,
+  build: string,
+  stage: string,
+  opts: { detail?: string | null; by?: string | null; upload?: PushUpload | null; error?: string | null; processing_state?: string | null } = {},
+): PushState {
+  const p = getProject(projectRef);
+  if (!p) throw new HttpError(404, `project ${projectRef} not found`);
+  const label = String(build ?? "").trim();
+  if (!label) throw new HttpError(400, 'build is required, e.g. "2.23.0 (4)"');
+  if (!PUSH_STAGES.includes(stage as PushStage)) throw new HttpError(400, `unknown stage "${stage}" (one of ${PUSH_STAGES.join(", ")})`);
+  const s = stage as PushStage;
+  const t = now();
+  const st = pushMeta(p);
+  let cur = st.current;
+  // A new build label starts a fresh push; the previous one drops into history (newest first, capped).
+  if (!cur || cur.build !== label) {
+    if (cur) st.history = [cur, ...st.history].slice(0, PUSH_HISTORY_MAX);
+    cur = { id: `${Date.now()}-${label}`, build: label, started_at: t, updated_at: t, started_by: opts.by ?? null, stage: s, detail: null, error: null, stages: [], upload: null, processing_state: null, done_at: null, ok: null };
+  }
+  cur.stage = s;
+  cur.updated_at = t;
+  if (opts.by && !cur.started_by) cur.started_by = opts.by;
+  if (opts.detail !== undefined) cur.detail = opts.detail;
+  if (opts.upload !== undefined) cur.upload = opts.upload;
+  if (opts.processing_state !== undefined) cur.processing_state = opts.processing_state;
+  if (s === "failed") cur.error = opts.error ?? opts.detail ?? "failed";
+  // One entry per stage change; progress within a stage (e.g. upload %) just updates detail/upload.
+  const last = cur.stages[cur.stages.length - 1];
+  if (!last || last.stage !== s) cur.stages.push({ stage: s, at: t, detail: opts.detail ?? null });
+  else if (opts.detail !== undefined) last.detail = opts.detail;
+  if (PUSH_TERMINAL.has(s)) { cur.done_at = t; cur.ok = s === "ready"; }
+  st.current = cur;
+  savePush(p, st);
+  return st;
+}
+
+/** Seconds a (finished) push spent in `stage`: from its entry to the next stage's entry. null if not reached. */
+export function pushStageSeconds(push: PushRecord, stage: PushStage): number | null {
+  const i = push.stages.findIndex((e) => e.stage === stage);
+  if (i < 0) return null;
+  const start = new Date(push.stages[i].at).getTime();
+  const nextEntry = push.stages[i + 1];
+  const end = nextEntry ? new Date(nextEntry.at).getTime() : (push.done_at ? new Date(push.done_at).getTime() : Date.now());
+  return Math.max(0, Math.round((end - start) / 1000));
+}
+
+/** Median seconds the `upload` stage took across finished pushes in history (for the elapsed-vs-median meter). null if none. */
+export function medianUploadSeconds(st: PushState): number | null {
+  const samples = st.history
+    .map((h) => pushStageSeconds(h, "upload"))
+    .filter((n): n is number => typeof n === "number" && n > 0)
+    .sort((a, b) => a - b);
+  if (!samples.length) return null;
+  const mid = Math.floor(samples.length / 2);
+  return samples.length % 2 ? samples[mid] : Math.round((samples[mid - 1] + samples[mid]) / 2);
+}
+
 /** Rework: back to the build lane with Hari's comment; the agent reworks it and returns it to Review. */
 export function reworkCard(id: number, text: string, actor: Actor) {
   const { card, p } = reviewCard(id);

@@ -331,6 +331,26 @@ async function api(req: Request, url: URL): Promise<Response> {
     const b = await body(req);
     return json(testflight.configureProject(decodeURIComponent(r[1]), b.bundle_id || null));
   }
+  // The push script reports each TestFlight push stage here (best-effort; it never fails the push on our account).
+  if ((r = p.match(/^\/api\/projects\/([^/]+)\/testflight\/stage$/)) && m === "POST") {
+    const b = await body(req);
+    const proj = store.getProject(decodeURIComponent(r[1]));
+    if (!proj) throw new store.HttpError(404, `project ${decodeURIComponent(r[1])} not found`);
+    const st = store.recordStage(proj.key, String(b.build ?? ""), String(b.stage ?? ""), {
+      detail: b.detail ?? undefined, by: b.by ?? undefined, upload: b.upload ?? undefined, error: b.error ?? undefined,
+    });
+    // After the upload, Lanes takes over: poll App Store Connect for this build's processingState → ready/failed.
+    if (b.stage === "processing") testflight.startProcessingPoll(proj.key, String(b.build));
+    return json(st.current);
+  }
+  // The TestFlight strip's data: current push, history, and the two locks (build-lane + push).
+  if (p === "/api/testflight/push" && m === "GET") {
+    const proj = url.searchParams.get("project") ?? process.env.LANES_DEFAULT_PROJECT ?? "ffft";
+    const pr = store.getProject(proj);
+    if (!pr) throw new store.HttpError(404, `project ${proj} not found`);
+    const st = store.pushState(pr.key);
+    return json({ ...st, median_upload_sec: store.medianUploadSeconds(st), build_lock: agents.buildLanes(pr.key).lock, push_lock: agents.pushLock() });
+  }
 
   if (p === "/api/import" && m === "POST") return json(store.importData(await body(req)));
 
@@ -375,6 +395,7 @@ function lanIPs(): string[] {
 console.log(`Lanes running on port ${server.port}${TOKEN ? " (token required)" : " (no token: LAN only, never expose to the internet)"}`);
 console.log(`  local: http://localhost:${server.port}`);
 testflight.startPoller();
+testflight.resumeProcessingPolls(); // a push mid-processing when the server restarted keeps being polled
 agents.startRunner();
 // Questions left open past LANES_QUESTION_DEFAULT_HOURS get their stated default; the card's agent resumes.
 setInterval(() => {

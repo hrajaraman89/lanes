@@ -299,3 +299,35 @@ section.block > h3 { font-size: 12px; text-transform: uppercase; letter-spacing:
 .bl-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); }
 .bl-free, .bl-row.free .session { color: var(--muted); }
 .bl-stray { margin-top: 8px; font-size: 12px; color: var(--muted); }
+
+/* ---------- TestFlight push strip ---------- */
+.testflight { padding: 8px 16px 0; }
+.testflight details { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 8px 12px; }
+.testflight summary { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; cursor: pointer; list-style: none; font-weight: 700; min-height: 28px; }
+.testflight summary::-webkit-details-marker { display: none; }
+.testflight summary::after { content: "▾"; margin-left: auto; color: var(--muted); transition: transform .15s; }
+.testflight details:not([open]) summary::after { transform: rotate(-90deg); }
+.testflight .state { border-radius: 999px; padding: 1px 8px; font-weight: 600; background: var(--chip); color: var(--ink); font-size: 13px; }
+.testflight .state.agent { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+.testflight .state.ok { background: color-mix(in srgb, #2e9d5b 18%, transparent); }
+.testflight .state.warn { background: var(--warn-bg); color: var(--warn); }
+.tf-build { font-family: var(--mono); font-size: 13px; font-weight: 600; }
+.tf-body { margin-top: 8px; }
+.tf-meta { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; font-size: 12px; color: var(--muted); }
+.tf-detail { color: var(--muted); }
+.tf-bar { height: 6px; border-radius: 999px; background: var(--chip); overflow: hidden; margin: 8px 0 4px; }
+.tf-bar-fill { height: 100%; background: var(--accent); border-radius: 999px; transition: width .4s; }
+.tf-meter-label { font-size: 12px; color: var(--muted); }
+.tf-src { opacity: .75; }
+.tf-stages { display: flex; flex-wrap: wrap; gap: 4px 2px; align-items: center; margin-top: 10px; }
+.tf-stage { border-radius: 6px; padding: 1px 7px; font-size: 12px; background: var(--chip); color: var(--muted); white-space: nowrap; }
+.tf-stage small { opacity: .8; }
+.tf-stage.done { color: var(--ink); }
+.tf-stage.cur { background: color-mix(in srgb, var(--accent) 20%, transparent); color: var(--ink); font-weight: 600; }
+.tf-stage.fail { background: var(--warn-bg); color: var(--warn); }
+.tf-arrow { color: var(--muted); font-size: 11px; }
+.tf-history { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
+.tf-hhead { font-size: 12px; font-weight: 700; color: var(--muted); margin-bottom: 4px; }
+.tf-hrow { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: baseline; font-size: 13px; padding: 2px 0; }
+.tf-hdur { font-size: 12px; color: var(--muted); }
+.tf-hrow .mtext { margin-left: auto; font-size: 12px; color: var(--muted); }

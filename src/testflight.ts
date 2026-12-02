@@ -256,3 +256,81 @@ export function startPoller() {
     if (last && Date.now() - last >= pollIntervalMin() * 60_000) { last = Date.now(); void tick(); }
   }, 30_000);
 }
+
+// ---------- TestFlight push: Apple processing state ----------
+// After the upload, the push script reports stage "processing" and hands off: Lanes polls App Store
+// Connect for the build's processingState until VALID (→ "ready") or FAILED/INVALID (→ "failed").
+
+const PROCESSING_POLL_SEC = Number(process.env.LANES_TF_PROCESSING_POLL_SEC ?? 30);
+const PROCESSING_MAX_MIN = Number(process.env.LANES_TF_PROCESSING_MAX_MIN ?? 60);
+const processingPollers = new Set<string>();
+
+/** "2.23.0 (4)" → { version: "2.23.0", build: "4" }, or null if it doesn't parse. */
+function parseBuildLabel(label: string): { version: string; build: string } | null {
+  const m = label.match(/^(\d+(?:\.\d+)*)\s*\(([\w.-]+)\)$/);
+  return m ? { version: m[1], build: m[2] } : null;
+}
+
+async function appIdFor(p: store.Project, cfg: AscConfig): Promise<string | null> {
+  const t = settingsOf(p);
+  if (!t) return null;
+  if (t.app_id) return t.app_id;
+  try {
+    const apps = await ascGet(cfg, `/v1/apps?filter[bundleId]=${encodeURIComponent(t.bundle_id)}&fields[apps]=bundleId`);
+    const app = (apps.data ?? []).find((a: any) => a.attributes?.bundleId === t.bundle_id) ?? (apps.data ?? [])[0];
+    if (app) { saveSettings(p, { ...settingsOf(p)!, app_id: app.id }); return app.id; }
+  } catch (e) { console.warn(`testflight: app id lookup failed for ${t.bundle_id}: ${(e as Error).message}`); }
+  return null;
+}
+
+/** App Store Connect processingState (PROCESSING | VALID | FAILED | INVALID) for a build, or null if not found yet. */
+export async function fetchProcessingState(cfg: AscConfig, appId: string, version: string, build: string): Promise<string | null> {
+  const resp = await ascGet(cfg, `/v1/builds?filter[app]=${appId}&filter[version]=${encodeURIComponent(build)}&include=preReleaseVersion&fields[builds]=version,processingState&fields[preReleaseVersions]=version&limit=20`);
+  const pv = new Map<string, string>();
+  for (const inc of resp.included ?? []) if (inc.type === "preReleaseVersions") pv.set(inc.id, inc.attributes?.version);
+  const builds = (resp.data ?? []).filter((b: any) => b.attributes?.version === build);
+  const match = builds.find((b: any) => { const v = pv.get(b.relationships?.preReleaseVersion?.data?.id); return !v || !version || v === version; }) ?? builds[0];
+  return match?.attributes?.processingState ?? null;
+}
+
+/**
+ * Begins (or no-ops if already running) a fast poll of App Store Connect for this build's processingState,
+ * updating the push record until it's VALID (ready) or FAILED/INVALID (failed). Best-effort: any error is
+ * logged and retried; it stops after PROCESSING_MAX_MIN or once a newer push starts.
+ */
+export function startProcessingPoll(projectKey: string, buildLabel: string) {
+  const key = `${projectKey}:${buildLabel}`;
+  if (processingPollers.has(key)) return;
+  const parsed = parseBuildLabel(buildLabel);
+  if (!parsed) { console.warn(`testflight: can't parse build label "${buildLabel}" for processing poll`); return; }
+  processingPollers.add(key);
+  const deadline = Date.now() + PROCESSING_MAX_MIN * 60_000;
+  const poll = async () => {
+    const cfg = ascConfig();
+    const p = store.getProject(projectKey);
+    if (!cfg || !p) { processingPollers.delete(key); return; }
+    // Stop once this build is no longer the push being processed (newer push, or already terminal).
+    const cur = store.pushState(projectKey).current;
+    if (!cur || cur.build !== buildLabel || (cur.stage !== "processing" && cur.stage !== "upload")) { processingPollers.delete(key); return; }
+    try {
+      const appId = await appIdFor(p, cfg);
+      if (appId) {
+        const stateVal = await fetchProcessingState(cfg, appId, parsed.version, parsed.build);
+        if (stateVal === "VALID") { store.recordStage(projectKey, buildLabel, "ready", { detail: "Processed: testers can install.", processing_state: stateVal }); processingPollers.delete(key); return; }
+        if (stateVal === "FAILED" || stateVal === "INVALID") { store.recordStage(projectKey, buildLabel, "failed", { detail: `App Store Connect processing ${stateVal}.`, processing_state: stateVal }); processingPollers.delete(key); return; }
+        if (stateVal) store.recordStage(projectKey, buildLabel, "processing", { processing_state: stateVal });
+      }
+    } catch (e) { console.warn(`testflight processing poll ${key}: ${(e as Error).message}`); }
+    if (Date.now() > deadline) { processingPollers.delete(key); return; }
+    setTimeout(() => void poll(), PROCESSING_POLL_SEC * 1000);
+  };
+  setTimeout(() => void poll(), 2_000);
+}
+
+/** On server start, resume processing polls for any project whose current push is mid-upload/processing. */
+export function resumeProcessingPolls() {
+  for (const p of store.listProjects().filter(settingsOf)) {
+    const cur = store.pushState(p.key).current;
+    if (cur && (cur.stage === "processing" || cur.stage === "upload")) startProcessingPoll(p.key, cur.build);
+  }
+}

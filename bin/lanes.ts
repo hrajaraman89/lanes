@@ -82,6 +82,13 @@ const HELP = `lanes: read and write the Lanes board (server at ${BASE})
   lanes testflight setup <project> --bundle-id com.example.app
   lanes testflight status | poll [--since ISO|--days N] | off <project>
       Pull TestFlight feedback (screenshots + comments) and crash reports into Backlog.
+  lanes testflight stage --project ffft --build "2.23.0 (4)" --stage STAGE [--detail …] [--by …] [--error …]
+      Report one stage of the current TestFlight push for the board's status strip. STAGE is one of
+      bump | waiting-for-build-lane | archive | export | upload | processing | ready | failed.
+      push_to_testflight.py calls this at each step (best-effort; a Lanes failure never fails the push).
+      After "processing", Lanes polls App Store Connect for the build until it's VALID (ready) or FAILED.
+  lanes testflight push [--project ffft] [--json]
+      Show the current/last push: stage, who started it, the build-lane and push locks, and recent history.
 
   lanes import <file.json>          (also: lanes --import <file.json>)
       Projects + cards + links + questions. Idempotent on project id / card key.
@@ -539,6 +546,27 @@ switch (cmd) {
     } else if (sub === "poll") {
       const since = str(flags.since) ?? (str(flags.days) ? new Date(Date.now() - Number(flags.days) * 86400_000).toISOString() : undefined);
       for (const r of await req("POST", "/api/testflight/poll", since ? { since } : {})) console.log(r.error ? `${r.project}: error: ${r.error}` : `${r.project}: ${r.created} new card(s)`);
+    } else if (sub === "stage") {
+      // The push pipeline reports each stage here. Best-effort by design: on this account it must never fail a push.
+      const project = str(flags.project) ?? process.env.LANES_DEFAULT_PROJECT ?? "ffft";
+      const build = str(flags.build) ?? die('usage: lanes testflight stage --project ffft --build "2.23.0 (4)" --stage archive [--detail …] [--by …] [--error …]');
+      const stage = str(flags.stage) ?? die("--stage is required (bump|waiting-for-build-lane|archive|export|upload|processing|ready|failed)");
+      const payload: Record<string, unknown> = { build, stage };
+      if (flags.detail !== undefined) payload.detail = str(flags.detail);
+      if (flags.by !== undefined) payload.by = str(flags.by);
+      if (flags.error !== undefined) payload.error = str(flags.error);
+      if (flags["upload-json"] !== undefined) { try { payload.upload = JSON.parse(str(flags["upload-json"]) ?? "null"); } catch { die("--upload-json must be JSON"); } }
+      const r = await req("POST", `/api/projects/${encodeURIComponent(project)}/testflight/stage`, payload);
+      console.log(asJson ? JSON.stringify(r, null, 2) : `${project}: ${build} → ${stage}`);
+    } else if (sub === "push") {
+      const project = str(flags.project) ?? process.env.LANES_DEFAULT_PROJECT ?? "ffft";
+      const s = await req("GET", `/api/testflight/push?project=${encodeURIComponent(project)}`);
+      if (asJson) { console.log(JSON.stringify(s, null, 2)); break; }
+      const c = s.current;
+      console.log(c ? `current: ${c.build} · ${c.stage}${c.detail ? ` — ${c.detail}` : ""}${c.started_by ? ` (by ${c.started_by})` : ""}` : "no push recorded");
+      if (s.build_lock) console.log(`build-lane lock: ${s.build_lock.owner}${s.build_lock.what ? ` (${s.build_lock.what})` : ""}`);
+      if (s.push_lock) console.log(`push lock: pid ${s.push_lock.pid}`);
+      for (const h of s.history ?? []) console.log(`  ${h.build}: ${h.ok ? "ready" : h.stage}`);
     } else if (sub === "status" || !sub) {
       const s = await req("GET", "/api/testflight");
       if (asJson) { console.log(JSON.stringify(s, null, 2)); break; }
@@ -546,7 +574,7 @@ switch (cmd) {
       console.log(`polls every ${s.interval_min} min`);
       for (const p of s.projects) console.log(`${p.project}: ${p.bundle_id}  imported ${p.imported ?? 0}  last poll ${p.last_poll_at ?? "never"}${p.last_error ? `  ERROR: ${p.last_error}` : ""}`);
       if (!s.projects.length) console.log("no projects set up (lanes testflight setup <project> --bundle-id …)");
-    } else die("usage: lanes testflight setup|status|poll|off");
+    } else die("usage: lanes testflight setup|status|poll|off|stage|push");
     break;
   }
 

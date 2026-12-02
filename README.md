@@ -31,6 +31,7 @@ Data lives in `data/` (git-ignored): `data/lanes.db` and uploaded files under `d
 | `LANES_DEFAULT_PROJECT` | oldest project | Where backlog items without a project go |
 | `LANES_ASC_ISSUER_ID`, `LANES_ASC_KEY_PATH`, `LANES_ASC_KEY_ID` | fastlane's `FASTLANE_API_*`, then `~/.appstoreconnect/private_keys` | App Store Connect API key for TestFlight import |
 | `LANES_TESTFLIGHT_INTERVAL_MIN` | `10` | How often to pull TestFlight feedback; `0` disables |
+| `LANES_TF_PROCESSING_POLL_SEC`, `LANES_TF_PROCESSING_MAX_MIN` | `30`, `60` | After a push's upload, how often / how long to poll App Store Connect for the build's processingState |
 | `LANES_TESTFLIGHT_BACKFILL_DAYS` | `7` | On first poll, how far back to import |
 | `LANES_MDNS_NAME` | `lanes` | Bonjour name to advertise (`lanes` → `lanes.local`); empty disables it |
 | `LANES_QUESTION_DEFAULT_HOURS` | `12` | Open questions older than this get their stated default (actor=system); mockup approvals never do |
@@ -126,6 +127,8 @@ lanes import <file.json>              # also: lanes --import <file.json>
 
 lanes testflight setup <project> --bundle-id com.example.app
 lanes testflight status | poll | off <project>
+lanes testflight stage --project ffft --build "2.23.0 (4)" --stage STAGE [--detail …] [--by …]
+lanes testflight push [--project ffft] [--json]
 
 lanes group create <key> --project P --session local_x [--title T] [--cards 52,53,54]
 lanes group add|remove <key> <card...>
@@ -188,6 +191,8 @@ It logs its decision on each card and ends with `lanes burst done <id> --summary
 **Approved → In Build → Shipped (the build hooks).** In Approved the agent lands the card on main: status "Landing on main.", then "On main (<sha>), waiting for next TestFlight." Two hooks move landed cards on; both take `--build "<version> (<build>)"` and the build's commit (`--sha`, or the tag `v2.22.0-31` without it) and check each card's "On main (<sha>)" commit is an ancestor of it (actor=system):
 - `lanes building --build "2.22.0 (31)" --sha <build commit>` (`POST /api/projects/:key/building {build, sha}`), right before the archive/upload starts: Approved cards in the build → **In Build** with "In TestFlight build 2.22.0 (31), uploading." (events `lane_moved` via testflight and `in_build`, which records the landed sha). In Build cards from an earlier attempt that never uploaded are relabelled with the new build.
 - `lanes shipped --build "2.22.0 (31)" --sha <build commit>` (`POST /api/projects/:key/shipped {build, sha}`), after the upload: In Build **and** Approved cards in the build → **Shipped** with "In TestFlight build 2.22.0 (31)." (events `lane_moved` and `shipped`). Approved counts too, so a push script without the `building` call still works.
+
+**The TestFlight push strip (push *status*).** The hooks above move *cards*; this is the *push itself*. A strip at the top of the board shows the current (or last) TestFlight push: its build, the stage it's in with the time spent in each stage, who started it, and the two locks it holds. `scripts/push_to_testflight.py` reports each stage with `lanes testflight stage --project ffft --build "<v> (<b>)" --stage STAGE [--detail …] [--by …] [--error …]` (`POST /api/projects/:key/testflight/stage`), where STAGE is one of **bump · waiting-for-build-lane · archive · export · upload · processing · ready · failed**. It's best-effort: a Lanes failure never fails the push. After the upload the script reports `processing` and hands off — Lanes then polls App Store Connect for the build's `processingState` (reusing the TestFlight import credentials) every `LANES_TF_PROCESSING_POLL_SEC` (30) seconds, up to `LANES_TF_PROCESSING_MAX_MIN` (60) minutes, until it's **VALID** (→ `ready`, "testers can install") or **FAILED/INVALID** (→ `failed`). The current push and the last ten are kept in the project's `meta.push`; In-Build cards show the live stage chip ("Archiving · 3m", "Uploading · 1m10s / ~1m", "Processing at Apple"). altool/fastlane don't print live upload bytes, so the upload meter is **elapsed vs the median of recent uploads** (it uses real percent/bytes if a `--upload-json {percent|bytes,total}` is ever reported instead). `lanes testflight push [--project ffft] [--json]` and `GET /api/testflight/push?project=ffft` return the strip's data: `{ current, history, median_upload_sec, build_lock, push_lock }`. The build-lane lock is read from `~/.ffft-build-lane/lock` and the push lock from `~/.ffft-lanes/testflight.lock` (a dead holder's lock doesn't count).
 
 Cards still landing, or landed after the build commit, stay. **TestFlight feedback** (cards the import keyed `tf-shot-<id>` / `tf-crash-<id>`): when `lanes shipped` moves one to Shipped (after the upload, never at Approve or In Build) Lanes marks it "Resolved in TestFlight <build>" (`cards.feedback_resolved`, a chip on the card, a system log line and a `feedback_resolved` event). App Store Connect's beta feedback has no resolved state (only GET and DELETE), so by default it's left untouched; `lanes project set <key> --resolve-feedback delete` opts a project into deleting the submission there after the upload (best-effort, logged on the card, never fails the hook). Off by default. ffft's `scripts/push_to_testflight.py` calls both, so nobody has to remember; a failed call never fails the push, and it prints the `lanes shipped` command to run by hand. **In Build** means "in the build uploading now"; **Shipped** means "in an uploaded TestFlight build" (or "Closed: no change needed").
 
@@ -405,6 +410,8 @@ Every route is under `/api` and speaks JSON. Requests count as `actor=claude` un
 - `POST /cards/:id/approve` (moves it to Approved; Hari, or actor=claude for a card that doesn't need him), `POST /cards/:id/rework` `{comment}` (Hari only)
 - `POST /cards/:id/archive` `{reason}`, `POST /cards/:id/unarchive` (Hari only)
 - `POST /projects/:key/shipped` `{build, sha}` (the TestFlight build hook)
+- `POST /projects/:key/testflight/stage` `{build, stage, detail?, by?, upload?, error?}` (push status; after `processing`, Lanes polls App Store Connect)
+- `GET /testflight/push?project=ffft` → `{current, history, median_upload_sec, build_lock, push_lock}`
 - `GET /cards?project=&lane=&archived` (archived cards only with `archived`)
 - `GET /build-lanes?project=`
 - `POST /backlog`
