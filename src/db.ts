@@ -306,7 +306,7 @@ export function getCardFull(id: number) {
     .map(rowToEvent);
   const attachments = listAttachments(id);
   const project = getProject(card.project_id)!;
-  return { ...card, lanes: project.lanes, repo_path: project.repo_path, links, questions, attachments, events, waiting: waitingReasons(card, project), evidence_since: evidenceSince(id, project), question_default_hours: QUESTION_DEFAULT_HOURS };
+  return { ...card, lanes: project.lanes, repo_path: project.repo_path, links, questions, attachments, events, waiting: waitingReasons(card, project), burst_triage: burstTriage(card, project), evidence_since: evidenceSince(id, project), question_default_hours: QUESTION_DEFAULT_HOURS };
 }
 
 /** Old lane names that still resolve, so runs started before the five-lane board keep working. */
@@ -1157,6 +1157,19 @@ export function backlogHold(c: Card): string | null {
 function triaged(c: Card): boolean {
   if (c.status.trim() && !/^(Queued|Moved to|Blocked:)/i.test(c.status)) return true;
   return !!db.query("SELECT 1 FROM agents WHERE card_id = ? AND state = 'done' LIMIT 1").get(c.id);
+}
+
+/**
+ * How far per-card triage has got while a Backlog card's burst is still open — so the board can show the card's
+ * own state instead of a bare "Settling" that hides it. Each card is triaged right away; the single consolidation
+ * run (the fan-in) only sorts the burst once it settles. null until triage has produced something (then the card
+ * still reads "Settling · until …"), or outside an open Backlog burst.
+ */
+export function burstTriage(c: Card & { agent_state?: string | null }, p: Project): "triaging" | "held" | "triaged" | null {
+  if (!isLane(p, c.lane, "Backlog") || c.burst_state !== "open") return null;
+  if (c.agent_state === "running") return "triaging";
+  if (!triaged(c)) return null;
+  return backlogHold(c) ? "held" : "triaged";
 }
 
 export function waitingOnHuman(projectRef?: string) {

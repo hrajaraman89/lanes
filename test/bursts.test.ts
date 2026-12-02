@@ -128,6 +128,32 @@ describe("forward moves during a burst", () => {
   });
 });
 
+describe("burst triage state (board chip)", () => {
+  test("surfaces per-card triage during an open burst; bare Settling only before triage, nothing once settled", async () => {
+    const a = await tf(T0 + 500 * MIN, "chip@x");
+    const p = store.getProject(P)!;
+    const bt = (id: number) => store.burstTriage(store.getCard(id)!, p);
+    store.db.query("DELETE FROM agents WHERE card_id = ?").run(a.id);
+    store.db.query("INSERT INTO agents (card_id, state, reason) VALUES (?, 'queued', 'added')").run(a.id);
+    // Fresh: queued for triage, nothing produced yet → null (board still shows "Settling · until …").
+    expect(store.getCard(a.id)!.burst_state).toBe("open");
+    expect(bt(a.id)).toBeNull();
+    // Triage running.
+    store.db.query("UPDATE agents SET state = 'running' WHERE card_id = ?").run(a.id);
+    expect(bt(a.id)).toBe("triaging");
+    // Triage done, nothing holds it → triaged, waiting for the fan-in.
+    store.db.query("UPDATE agents SET state = 'done' WHERE card_id = ?").run(a.id);
+    triage(a.id, "no");
+    expect(bt(a.id)).toBe("triaged");
+    // Held for Hari → held (his call), even mid-burst.
+    store.updateCard(a.id, { hold: "contradicts another card" }, "claude");
+    expect(bt(a.id)).toBe("held");
+    // Once the burst is done it's no longer a settle-window chip (the normal Backlog chips take over).
+    store.finishBurst(a.burst_id!, "test", "system");
+    expect(bt(a.id)).toBeNull();
+  });
+});
+
 describe("merge", () => {
   test("copies files and spec, closes the duplicate, records merged on both, tells an in-flight kept card", async () => {
     const keep = store.createCard({ project: P, title: "rest digits seam", spec: "Seam between digits." }, "human");

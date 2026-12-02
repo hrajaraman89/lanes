@@ -303,12 +303,17 @@ function stateChip(c) {
   if (c.open_mockups) return ["Mockup to approve", "you"];
   if (qs > 0) return [`Question · ${qs}`, "you"];
   if (/^Blocked:/i.test(s)) return ["Blocked", "warn"];
-  // A burst of feedback settles before anything builds; then one consolidation run sorts it.
+  // A burst of feedback settles before anything builds. Each card is triaged right away (decentralized); one
+  // consolidation run (the fan-in) sorts the whole burst once it settles. Surface the card's own triage state
+  // during the window — a bare "Settling" used to hide it. burst_triage is set only once triage produced something.
+  if (lane === "backlog" && c.burst_state === "consolidating") return ["Consolidating", "agent"];
   if (lane === "backlog" && c.burst_state === "open") {
+    if (c.burst_triage === "triaging") return ["Triaging", "agent"];
+    if (c.burst_triage === "held") return ["Held · your call", "you"];
+    if (c.burst_triage === "triaged") return ["Triaged · waiting for fan-in", "muted"];
     const t = new Date(c.burst_settles_at);
     return [`Settling · until ${t.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`, "muted"];
   }
-  if (lane === "backlog" && c.burst_state === "consolidating") return ["Consolidating", "agent"];
   if (lane === "review" && !c.approved_at && !busy) return c.needs_hari === "no" ? ["Auto-approving", "agent"] : ["Waiting on you", "you"];
   if (lane === "approved" || lane === "shipping") return /^On main \(/i.test(s) ? ["On main · next TestFlight", "ok"] : /^Ready to land/i.test(s) ? ["Ready to land", "agent"] : ["Approved · landing", "agent"];
   if (lane === "in build") {

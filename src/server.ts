@@ -106,7 +106,7 @@ async function api(req: Request, url: URL): Promise<Response> {
 
   if (p === "/api/cards" && m === "GET") {
     const cards = store.listCards({ project: url.searchParams.get("project") ?? undefined, lane: url.searchParams.get("lane") ?? undefined, archived: url.searchParams.has("archived") });
-    return json(cards.map((c) => ({ ...c, waiting: store.waitingReasons(c, store.getProject(c.project_id)!) })));
+    return json(cards.map((c) => { const p = store.getProject(c.project_id)!; return { ...c, waiting: store.waitingReasons(c, p), burst_triage: store.burstTriage(c, p) }; }));
   }
   if (p === "/api/cards" && m === "POST") return json(store.createCard(await body(req), actor), 201);
 
