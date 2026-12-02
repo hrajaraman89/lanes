@@ -333,6 +333,8 @@ Cluster the remaining Backlog cards (the burst's, plus other Backlog cards that 
 
 # 4. Fan-out
 
+First, any burst card whose needs_hari isn't set (triaged before the rule existed, or triage skipped it): decide it now with the Needs Hari rules and record it (\`lanes card update <id> --needs-hari no|yes --needs-hari-reason "<why>"\`) before moving anything. Every card you move on must have needs_hari no recorded.
+
 - A group whose cards all have needs_hari no: move each card to Ready (\`lanes card update <id> --lane Ready --status "Consolidated into group <key>; the group agent builds it."\`), then \`lanes group start <key>\`.
 - A group with any card that needs Hari: leave all its cards in Backlog (status "Consolidated into group <key>; waits for Hari's move to Ready."). When Hari moves them to Ready, the group agent starts.
 - An ungrouped card with needs_hari no: \`lanes card update <id> --lane Ready --start-agent --status "Consolidated: building on its own."\` (its own agent resumes and builds it).
