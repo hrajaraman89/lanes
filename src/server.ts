@@ -161,11 +161,12 @@ async function api(req: Request, url: URL): Promise<Response> {
     const b = await body(req);
     return json(store.ask(Number(r[1]), b.text, b.choices ?? null, actor, { kind: b.kind, default: b.default }), 201);
   }
-  // Hari's buttons on a card in Review. Only the board (actor=human) may press them.
+  // Hari's buttons on a card in Review. Rework is his alone. Approve from an agent (actor=claude) is the auto-approve
+  // of a card that doesn't need Hari (needs_hari 'no', evidence, nothing open); approveCard refuses anything else.
   if ((r = p.match(/^\/api\/cards\/(\d+)\/(approve|rework)$/)) && m === "POST") {
-    if (actor !== "human") throw new store.HttpError(403, `Only Hari can ${r[2]} a card. Leave it in Review and stop.`);
     const id = Number(r[1]);
     if (r[2] === "approve") return json(store.approveCard(id, actor));
+    if (actor !== "human") throw new store.HttpError(403, `Only Hari can rework a card. Leave it in Review and stop.`);
     return json(store.reworkCard(id, String((await body(req)).comment ?? ""), actor));
   }
   // Archive / unarchive: Hari's action only. Archiving stops the card's agent runs and frees its lane claim.

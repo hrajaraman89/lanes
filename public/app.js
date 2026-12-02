@@ -203,7 +203,7 @@ function stateChip(c) {
   if (c.open_mockups) return ["Mockup to approve", "you"];
   if (qs > 0) return [`Question · ${qs}`, "you"];
   if (/^Blocked:/i.test(s)) return ["Blocked", "warn"];
-  if (lane === "review" && !c.approved_at && !busy) return ["Waiting on you", "you"];
+  if (lane === "review" && !c.approved_at && !busy) return c.needs_hari === "no" ? ["Auto-approving", "agent"] : ["Waiting on you", "you"];
   if (lane === "approved" || lane === "shipping") return /^On main \(/i.test(s) ? ["On main · next TestFlight", "ok"] : /^Ready to land/i.test(s) ? ["Ready to land", "agent"] : ["Approved · landing", "agent"];
   if (lane === "in build") return ["Uploading to TestFlight", "agent"];
   if (lane === "shipped" && c.feedback_resolved) return [`Resolved in TestFlight ${c.feedback_resolved}`, "ok"];
@@ -224,13 +224,31 @@ function groupChip(c) {
   return c.group_key ? `<span class="grp" title="Group ${esc(c.group_title || c.group_key)}: its owner session handles this card">⧉ ${esc(c.group_key)}</span>` : "";
 }
 
+// "Needs Hari?" = no: the agent moves it to Ready and approves it itself. Shown until it's approved.
+const AUTO_LANES = ["backlog", "ready", "building", "review"];
+function autoChip(c) {
+  if (c.needs_hari !== "no" || c.archived_at || !AUTO_LANES.includes(c.lane.toLowerCase())) return "";
+  return `<span class="grp auto" title="Doesn't need Hari${c.needs_hari_reason ? `: ${esc(c.needs_hari_reason)}` : ""}">Auto-ship</span>`;
+}
+
+// Card page: why it ships without Hari, and his "Hold for me" (sets needs_hari yes; an agent can't undo it).
+function needsHariSection(c) {
+  if (c.archived_at || !AUTO_LANES.includes(c.lane.toLowerCase())) return "";
+  if (c.needs_hari === "no") return `<section class="block"><h3>Auto-ship</h3>
+    <div class="status-note">Doesn't need you: the agent builds it and approves it itself.${c.needs_hari_reason ? ` ${esc(c.needs_hari_reason)}` : ""}</div>
+    <div class="move" style="margin-top:8px"><button class="btn" data-hold>Hold for me</button></div></section>`;
+  if (c.needs_hari === "yes" && c.needs_hari_by === "human")
+    return `<div class="d-sub" style="margin-top:8px"><span class="pending">Held for you${c.needs_hari_reason ? `: ${esc(c.needs_hari_reason)}` : ""}. It waits for your Approve.</span></div>`;
+  return "";
+}
+
 function cardHTML(c) {
   const chip = stateChip(c);
   return `<div class="card" data-id="${c.id}" draggable="true">
     <a class="card-link" href="#/${encodeURIComponent(state.project.key)}/${c.id}">
       <div class="t">${esc(c.title)}</div>
       ${c.status ? `<div class="status">${esc(c.status)}</div>` : ""}
-      <div class="meta">${chip ? `<span class="state ${chip[1]}">${esc(chip[0])}</span>` : ""}${groupChip(c)}<span class="mtext">#${c.id} · ${ago(c.updated_at)}</span></div>
+      <div class="meta">${chip ? `<span class="state ${chip[1]}">${esc(chip[0])}</span>` : ""}${groupChip(c)}${autoChip(c)}<span class="mtext">#${c.id} · ${ago(c.updated_at)}</span></div>
     </a>
     <button class="card-menu" data-card-menu="${c.id}" aria-label="Card actions" title="Card actions">⋯</button>
     ${state.menuFor === c.id ? `<div class="card-actions"><button class="btn small" data-archive="${c.id}">Archive…</button><button class="btn small" data-menu-close>Cancel</button></div>` : ""}
@@ -473,7 +491,7 @@ const KIND_TEXT = {
   created: (p) => `created in ${esc(p.lane)}`,
   lane_moved: (p) => `moved ${esc(p.from)} → <b>${esc(p.to)}</b>`,
   answered: (p) => `answered “${esc(p.question)}”: <span class="txt">${esc(p.answer)}</span>`,
-  approved: () => `<b>approved</b> the evidence`,
+  approved: (p) => p.auto ? `<b>auto-approved</b> it (doesn't need Hari${p.reason ? `: ${esc(p.reason)}` : ""})` : `<b>approved</b> the evidence`,
   archived: (p) => `<b>archived</b> the card${p.reason ? `: ${esc(p.reason)}` : ""}`,
   unarchived: (p) => `<b>unarchived</b> it to ${esc(p.to)}`,
   feedback_resolved: (p) => `resolved this TestFlight feedback in build <b>${esc(p.build)}</b>`,
@@ -523,13 +541,14 @@ function renderDetail() {
     <div class="d-head"><button class="back" data-close>‹ ${esc(c.project)}</button><span class="spacer"></span>
       ${next ? `<button class="btn small primary" data-move="${esc(next)}">Move to ${esc(next)} →</button>` : ""}</div>
     <h1 id="d-title">${esc(c.title)}</h1>
-    <div class="d-sub"><span class="chip">${esc(c.lane)}</span>${c.feedback_resolved ? `<span class="chip ok" title="TestFlight feedback fixed in this uploaded build">Resolved in TestFlight ${esc(c.feedback_resolved)}</span>` : ""}${groupChip(c)}<span>#${c.id}</span><span>updated ${ago(c.updated_at)}</span>${c.attachments.length ? `<span>· ${c.attachments.length} file${c.attachments.length > 1 ? "s" : ""}</span>` : ""}
+    <div class="d-sub"><span class="chip">${esc(c.lane)}</span>${c.feedback_resolved ? `<span class="chip ok" title="TestFlight feedback fixed in this uploaded build">Resolved in TestFlight ${esc(c.feedback_resolved)}</span>` : ""}${groupChip(c)}${autoChip(c)}<span>#${c.id}</span><span>updated ${ago(c.updated_at)}</span>${c.attachments.length ? `<span>· ${c.attachments.length} file${c.attachments.length > 1 ? "s" : ""}</span>` : ""}
       ${c.source && c.source !== "import" ? `<span>· via ${esc(c.source)}${c.source_from ? ` from ${esc(c.source_from)}` : ""}</span>` : ""}
       ${c.branch ? `<span class="session">${esc(c.branch)}</span>` : ""}</div>
     ${c.archived_at ? `<section class="yourmove archived-note"><div class="ym-head">Archived <span class="ym-why">${ago(c.archived_at)}</span></div>
       <div class="ym-actions"><button class="btn primary" data-unarchive-card>Unarchive → Backlog</button></div></section>` : ""}
     ${sessionControls(c.session_id, c)}
     ${c.archived_at ? "" : yourMove(c)}
+    ${needsHariSection(c)}
     ${agentSection(c)}
     ${c.status ? `<section class="block"><h3>Status</h3><div class="status-note">${esc(c.status)}</div></section>` : ""}
     ${open.length ? `<section class="block"><h3>Open questions (${open.length})</h3>${openHTML}</section>` : ""}
@@ -712,6 +731,11 @@ $("#sheet").addEventListener("click", async (e) => {
   }
   if (t.closest("[data-archive-card]")) { if (await archiveFlow(state.card.id)) return go(state.project?.key); return; }
   if (t.closest("[data-unarchive-card]")) { await api("POST", `/api/cards/${state.card.id}/unarchive`, {}); toast("Back in Backlog"); return refresh(state.card.id); }
+  if (t.closest("[data-hold]")) {
+    await api("PATCH", `/api/cards/${state.card.id}`, { needs_hari: "yes", needs_hari_reason: "Hari: hold for me" });
+    toast("Held: it waits for your Approve");
+    return refresh(state.card.id);
+  }
   if (t.closest("[data-approve]")) {
     await api("POST", `/api/cards/${state.card.id}/approve`, {});
     toast("Approved; moved to Approved, landing next");

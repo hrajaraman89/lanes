@@ -111,6 +111,9 @@ addColumn("questions", "answered_by", "TEXT");       // human | system (default 
 addColumn("cards", "archived_at", "TEXT");           // set when Hari archives a card: hidden from the board, no agent runs
 addColumn("cards", "group_key", "TEXT");             // card_groups.key: one owner session gets this card's events, no per-card agent
 addColumn("cards", "feedback_resolved", "TEXT");     // TestFlight feedback card: the build it shipped in ("2.22.0 (104)")
+addColumn("cards", "needs_hari", "TEXT");            // 'yes' | 'no' | NULL (undecided): does this card need Hari's Ready move and Approve?
+addColumn("cards", "needs_hari_reason", "TEXT");     // why, one line (shown on the card page)
+addColumn("cards", "needs_hari_by", "TEXT");         // actor that last set needs_hari: human = Hari's call, which an agent can't lower
 db.exec(`
 CREATE TABLE IF NOT EXISTS card_groups (
   id INTEGER PRIMARY KEY,
@@ -210,6 +213,7 @@ export type Card = {
   source_from: string | null; session_requested_at: string | null; position: number; created_at: string; updated_at: string;
   approved_at: string | null; archived_at: string | null; open_questions: number; open_mockups: number; attachment_count: number;
   group_key: string | null; group_title: string | null; group_session: string | null; feedback_resolved: string | null;
+  needs_hari: "yes" | "no" | null; needs_hari_reason: string | null; needs_hari_by: Actor | null;
 };
 const CARD_SELECT = `
   SELECT c.*, p.name AS project, p.key AS project_key,
@@ -303,7 +307,10 @@ export function createCard(input: NewCard, actor: Actor, eventKind: string | nul
 
 export function updateCard(
   id: number,
-  patch: { lane?: string; status?: string; session_id?: string; spec?: string; title?: string; branch?: string; position?: number },
+  patch: {
+    lane?: string; status?: string; session_id?: string; spec?: string; title?: string; branch?: string; position?: number;
+    needs_hari?: string | null; needs_hari_reason?: string | null;
+  },
   actor: Actor,
   opts: { fromImport?: boolean } = {},
 ) {
@@ -313,8 +320,23 @@ export function updateCard(
     throw new HttpError(409, `card ${id} was archived by Hari (${card.status}). Leave it alone and stop.`);
   const p = getProject(card.project_id)!;
   if (patch.session_id !== undefined) patch.session_id = String(patch.session_id).trim() || (null as any);
+  const needs = patch.needs_hari !== undefined ? checkNeedsHari(card, patch.needs_hari, actor) : undefined;
   return db.transaction(() => {
     const changed: Record<string, unknown> = {};
+    // Set needs_hari before a lane move in the same call, so the move sees it (an agent's "no" + Backlog → Ready).
+    if (needs !== undefined && needs !== card.needs_hari) {
+      db.query("UPDATE cards SET needs_hari = ?, needs_hari_by = ? WHERE id = ?").run(needs, needs === null ? null : actor, id);
+      changed.needs_hari = needs;
+    } else if (needs !== undefined && needs === "yes" && actor === "human" && card.needs_hari_by !== "human") {
+      db.query("UPDATE cards SET needs_hari_by = 'human' WHERE id = ?").run(id); // Hari confirms an agent's "yes": now it's his
+    }
+    if (patch.needs_hari_reason !== undefined) {
+      const why = String(patch.needs_hari_reason ?? "").trim() || null;
+      if (why !== card.needs_hari_reason) {
+        db.query("UPDATE cards SET needs_hari_reason = ? WHERE id = ?").run(why, id);
+        changed.needs_hari_reason = why;
+      }
+    }
     if (patch.lane !== undefined) {
       const lane = resolveLane(p, patch.lane);
       if (lane !== card.lane) {
@@ -347,6 +369,22 @@ export function updateCard(
   })();
 }
 
+// ---------- "Needs Hari?" ----------
+/**
+ * Validates a needs_hari write and returns the value to store ('yes' | 'no' | null). Agents decide it at triage and
+ * re-check it at Review; Hari can set it too (the card page's "Hold for me" sets 'yes'). Once Hari has set 'yes',
+ * an agent may not lower it ('no' or clearing it); an agent may always raise it to 'yes'.
+ */
+function checkNeedsHari(card: Card, value: unknown, actor: Actor): "yes" | "no" | null {
+  const v = value === null ? "" : String(value).trim().toLowerCase();
+  const next = v === "" || v === "null" || v === "none" ? null : v === "yes" || v === "no" ? v : undefined;
+  if (next === undefined) throw new HttpError(400, `needs_hari is "yes" or "no" (or empty to clear), not "${value}"`);
+  if (actor !== "human" && card.needs_hari === "yes" && card.needs_hari_by === "human" && next !== "yes")
+    throw new HttpError(403, `Hari set card ${card.id} to need him ("Hold for me"${card.needs_hari_reason ? `: ${card.needs_hari_reason}` : ""}). ` +
+      `An agent can't change that back: leave needs_hari at yes, wait for his Approve in ${REVIEW} and stop.`);
+  return next;
+}
+
 // ---------- lane names ----------
 const REVIEW = "Review";
 const APPROVED = "Approved";
@@ -374,12 +412,15 @@ export function evidenceSince(cardId: number, p: Project): string | null {
  * An agent may move a card into Review only with a screenshot attached during this build, or with a status
  * that starts "No screenshot:" and says why (a change with nothing visible to show). Hari's moves aren't gated.
  */
-function checkEvidenceGate(card: Card, p: Project, status?: string) {
+function hasEvidence(card: Card, p: Project, status?: string): boolean {
   const s = (status ?? card.status ?? "").trim();
-  if (/^no screenshot:/i.test(s)) return;
+  if (/^no screenshot:/i.test(s)) return true;
   const since = evidenceSince(card.id, p) ?? "";
-  const shot = db.query("SELECT 1 FROM attachments WHERE card_id = ? AND mime LIKE 'image/%' AND created_at >= ? LIMIT 1").get(card.id, since);
-  if (shot) return;
+  return !!db.query("SELECT 1 FROM attachments WHERE card_id = ? AND mime LIKE 'image/%' AND created_at >= ? LIMIT 1").get(card.id, since);
+}
+
+function checkEvidenceGate(card: Card, p: Project, status?: string) {
+  if (hasEvidence(card, p, status)) return;
   throw new HttpError(409,
     `card ${card.id} can't move to ${REVIEW}: no screenshot attached since it entered ${buildLaneOf(p) ?? "building"}. ` +
     `Capture the changed screen with a UI test that saves a PNG, run it with ./run_ui_test.sh, then \`lanes attach ${card.id} <png>\`. ` +
@@ -460,18 +501,54 @@ function reviewCard(id: number) {
   return { card, p };
 }
 
-/** Approve: Lanes moves the card to Approved right away (so an approved card never sits in Review); the agent lands it. */
+/** The status a card entered Review with (the move's own --status), if it was set in the same call. */
+function reviewEntryStatus(cardId: number, p: Project): string | null {
+  const moved = db.query("SELECT id FROM events WHERE card_id = ? AND kind = 'lane_moved' AND json_extract(payload, '$.to') = ? ORDER BY id DESC LIMIT 1")
+    .get(cardId, p.lanes[laneIdx(p, REVIEW)]) as { id: number } | null;
+  if (!moved) return null;
+  const r = db.query("SELECT json_extract(payload, '$.status') AS s FROM events WHERE card_id = ? AND kind = 'updated' AND id > ? AND json_extract(payload, '$.status') IS NOT NULL ORDER BY id LIMIT 1")
+    .get(cardId, moved.id) as { s: string | null } | null;
+  return r?.s ?? null;
+}
+
+/**
+ * Why an agent (actor=claude) may not approve this card itself, or null when it may: the card is in Review,
+ * needs_hari is 'no', it has this build's screenshot or entered Review with "No screenshot: …", and no question or
+ * mockup is open. Anything else waits for Hari's Approve.
+ */
+export function autoApproveBlocker(card: Card, p: Project): string | null {
+  if (!isLane(p, card.lane, REVIEW)) return `card ${card.id} is in ${card.lane}, not ${REVIEW}`;
+  if (card.needs_hari !== "no")
+    return `card ${card.id} needs Hari (needs_hari is ${card.needs_hari ?? "unset"}${card.needs_hari_reason ? `: ${card.needs_hari_reason}` : ""}): wait for his Approve`;
+  if (card.open_mockups) return `card ${card.id} has a mockup waiting for Hari: needs Hari, wait for his Approve`;
+  if (card.open_questions) return `card ${card.id} has ${card.open_questions} open question${card.open_questions > 1 ? "s" : ""}: needs Hari, wait for his answers and his Approve`;
+  if (!hasEvidence(card, p) && !/^no screenshot:/i.test(reviewEntryStatus(card.id, p) ?? ""))
+    return `card ${card.id} has no screenshot attached since it entered ${buildLaneOf(p) ?? "building"} and didn't enter ${REVIEW} with "No screenshot: …": needs Hari, wait for his Approve`;
+  return null;
+}
+
+/**
+ * Approve: Lanes moves the card to Approved right away (so an approved card never sits in Review); the agent lands it.
+ * actor=human is Hari's button. actor=claude is the auto-approve of a card that doesn't need Hari (autoApproveBlocker).
+ */
 export function approveCard(id: number, actor: Actor) {
   const { card, p } = reviewCard(id);
+  const auto = actor !== "human";
+  if (auto) {
+    const why = autoApproveBlocker(card, p);
+    if (why) throw new HttpError(403, `Only Hari can approve this card: ${why}. Leave it in ${REVIEW} and stop.`);
+  }
+  const reason = (card.needs_hari_reason ?? "").trim() || "pointed fix with screenshot evidence";
+  const status = auto ? `Auto-approved (doesn't need Hari): ${reason.replace(/[.;\s]+$/, "")}; landing on main.` : "Approved by Hari; landing on main.";
   const to = p.lanes[laneIdx(p, APPROVED)] ?? null;
   db.transaction(() => {
-    db.query("UPDATE cards SET approved_at = COALESCE(approved_at, ?), status = ?, updated_at = ? WHERE id = ?").run(now(), "Approved by Hari; landing on main.", now(), id);
+    db.query("UPDATE cards SET approved_at = COALESCE(approved_at, ?), status = ?, updated_at = ? WHERE id = ?").run(now(), status, now(), id);
     if (to) {
       db.query("UPDATE cards SET lane = ?, position = (SELECT COALESCE(MAX(position), 0) + 1 FROM cards) WHERE id = ?").run(to, id);
       // The move is recorded as system (it's part of the Approve); the approved event is his and wakes the agent.
       addEvent(id, "lane_moved", "system", { from: card.lane, to, title: card.title, via: "approve" });
     }
-    addEvent(id, "approved", actor, { title: card.title, ...(to ? { to } : {}) });
+    addEvent(id, "approved", actor, { title: card.title, ...(to ? { to } : {}), ...(auto ? { auto: true, reason } : {}) });
   })();
   return getCard(id)!;
 }
@@ -625,6 +702,8 @@ export function reworkCard(id: number, text: string, actor: Actor) {
   if (!text.trim()) throw new HttpError(400, "Rework needs a comment: say what to change");
   const build = buildLaneOf(p) ?? p.lanes[laneIdx(p, REVIEW) - 1];
   db.transaction(() => {
+    // He reviewed it and wants changes: the reworked build waits for his Approve too (an agent can't lower this).
+    db.query("UPDATE cards SET needs_hari = 'yes', needs_hari_by = 'human', needs_hari_reason = ? WHERE id = ?").run("Hari asked for rework", id);
     db.query("UPDATE cards SET lane = ?, approved_at = NULL, status = ?, position = (SELECT COALESCE(MAX(position), 0) + 1 FROM cards), updated_at = ? WHERE id = ?")
       .run(build, card.group_key ? `Rework requested by Hari; group ${card.group_key} owner notified.` : "Rework requested by Hari; agent resuming.", now(), id);
     // The move is recorded as system (it isn't a lane move Hari made); the rework event is his and wakes waiters.
@@ -674,8 +753,10 @@ export function waitingReasons(c: Card & { agent_state?: string | null }, p: Pro
   if (c.open_mockups) reasons.push("approve mockup");
   if (/^Blocked:/i.test(c.status)) reasons.push("blocked");
   const agentBusy = c.agent_state === "running" || c.agent_state === "queued";
-  if (isLane(p, c.lane, REVIEW) && !c.approved_at && !agentBusy) reasons.push("review: Approve or Rework");
-  if (isLane(p, c.lane, "Backlog") && !agentBusy && triaged(c)) reasons.push("triaged: move to Ready to build");
+  // needs_hari 'no': the agent moves it to Ready and approves it itself, so neither waits on him.
+  const auto = c.needs_hari === "no";
+  if (isLane(p, c.lane, REVIEW) && !c.approved_at && !agentBusy && !auto) reasons.push("review: Approve or Rework");
+  if (isLane(p, c.lane, "Backlog") && !agentBusy && !auto && triaged(c)) reasons.push("triaged: move to Ready to build");
   return reasons;
 }
 
@@ -747,17 +828,34 @@ export function claimCard(cardId: number, session: string, actor: Actor) {
 const IN_BUILD_ROW = `| **In Build** | A TestFlight build containing your "On main (<sha>)" commit is archiving or uploading ("In TestFlight build <version> (<build>), uploading."). Nothing to do. | **The TestFlight build hook** → Shipped |`;
 const NEVER_MOVE = `Never move a card into Approved or In Build, never Approved/In Build → Shipped, never forward out of Review (push_to_testflight.py moves landed cards: \`lanes building\` → In Build when the archive starts, \`lanes shipped\` → Shipped after the upload; by hand: \`lanes shipped --build "<version> (<build>)" --sha <sha>\`)`;
 
+/**
+ * "Needs Hari?": the rules every agent applies at triage (and re-checks at Review). 'no' lets the agent move the card
+ * Backlog → Ready itself and approve it in Review with `lanes card approve` (autoApproveBlocker); 'yes' keeps both of
+ * Hari's steps. Shared by the default playbook and the briefs (brief.ts), so a custom playbook still gets them.
+ */
+export const NEEDS_HARI_RULES = `**Needs Hari?** Decide it for every card at triage and record it: \`lanes card update <id> --needs-hari no --needs-hari-reason "<why, one line>"\` (or \`--needs-hari yes\`). It is **no** only when ALL of these hold; any doubt → **yes**:
+- the card came from Hari: his own TestFlight feedback, his "+ Add", or an orchestrator acting on his chat. Feedback from any other tester → yes;
+- it's pointed, not structural;
+- the report states the wanted outcome and the fix does exactly that: no product/UX choice, no questions asked;
+- no new screen, redesign or mockup;
+- not a risk area: persisted data, SwiftData models or migrations, backup or sync, purchases/subscriptions, AI prompts or the Cloudflare worker, watch connectivity, anything that deletes user data;
+- the evidence will settle it alone: a screenshot showing the reported symptom fixed, tests green, nothing material untested.
+
+**No:** move it Backlog → Ready yourself (\`lanes card update <id> --lane Ready\`, no --start-agent: you're already running) and build it in the same run. In Review, re-check: if the change grew or the evidence is shaky, set \`--needs-hari yes --needs-hari-reason "<why>"\` and wait for Hari's Approve. Otherwise approve it yourself with \`lanes card approve <id>\` (Lanes checks needs_hari, this build's screenshot or a "No screenshot:" status, and no open question or mockup) and carry on exactly as after his Approve: land it and ship it. **Yes:** as always, stop in Backlog until he (or the orchestrator) moves it to Ready, and wait for his Approve in Review. Once Hari sets yes ("Hold for me" on the card, or a Rework), you can't set it back to no.`;
+
 export const DEFAULT_PLAYBOOK = `| Lane | What the card's session does | Who moves it on |
 |---|---|---|
-| **Backlog** | Triage, read-only: retitle the card, log the root cause and whether it's pointed or structural, ask any real product/UX questions (each with a default). Build nothing. | **The orchestrator** (or Hari) → Ready |
+| **Backlog** | Triage, read-only: retitle the card, log the root cause and whether it's pointed or structural, ask any real product/UX questions (each with a default), and decide **Needs Hari?** (below) with \`lanes card update <id> --needs-hari <yes or no> --needs-hari-reason "<why>"\`. Build nothing while it's yes. | **The orchestrator** (or Hari) → Ready; **you**, when needs_hari is no |
 | **Ready** | The go-ahead to build (the orchestrator's or Hari's). Claim a build lane and move the card to Building. | **You** → Building |
 | **Building** | New screens or redesigns only: first attach an HTML mockup and \`lanes ask <id> "…" --mockup\`, then wait for Hari's Approve before writing app code. Then build it on a branch per the repo's rules, run the tests, attach screenshots of the changed screen. | **You** → Review with the evidence |
-| **Review** | Your evidence waits for Hari's **Approve** or **Rework** button, nothing else. Approve moves the card to Approved. Rework moves it back to Building with his comment. | **Hari's buttons** |
+| **Review** | Your evidence waits for Hari's **Approve** or **Rework** button. Approve moves the card to Approved. Rework moves it back to Building with his comment. Needs Hari = no: re-check it (change grew, evidence shaky → set yes and wait), then \`lanes card approve <id>\` approves it yourself and you carry on as after his Approve. | **Hari's buttons**; **you**, with \`lanes card approve\` when needs_hari is no |
 | **Approved** | Hari approved it. Land it on main (status "Landing on main", then "On main (<sha>), waiting for next TestFlight."). Push TestFlight unless another card is mid-landing or a push is running (cards in Ready/Building/Review don't block it). | **The TestFlight build hook** → In Build |
 ${IN_BUILD_ROW}
 | **Shipped** | In a TestFlight build ("In TestFlight build <version> (<build>).") or closed with no change. | — |
 
-${NEVER_MOVE}, and never skip Review for a code change (test-only too); Lanes refuses all of these. A card that needs no change at all closes straight to Shipped with --status "Closed: no change needed (<why>)." Questions go on the card with \`lanes ask <id> "…" --choices "a,b" --default a\`: answering them resumes you, and after ${QUESTION_DEFAULT_HOURS} h unanswered Lanes applies the default. Treat every comment as an instruction for this card.`;
+${NEVER_MOVE}, and never skip Review for a code change (test-only too); Lanes refuses all of these.
+
+${NEEDS_HARI_RULES}`;
 
 
 // ---------- card groups ----------

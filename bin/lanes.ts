@@ -21,11 +21,18 @@ const HELP = `lanes: read and write the Lanes board (server at ${BASE})
   lanes card create --project P --title T [--lane L] [--spec-file f.md | --spec TEXT]
                     [--session local_x] [--status TEXT] [--json]
   lanes card update <id> [--lane L] [--status TEXT] [--session ID] [--title T] [--branch B]
-                    [--spec-file f.md | --spec TEXT] [--start-agent] [--json]
+                    [--spec-file f.md | --spec TEXT] [--start-agent]
+                    [--needs-hari yes|no] [--needs-hari-reason "<why>"] [--json]
       Agents move cards Backlog → Ready → Building → Review themselves. Hari's gates stay: Review is left only by
       his Approve / Rework, a pending mockup blocks Building, a question with no default blocks moving on, and only
       he archives. A move leaves the status alone unless you pass --status. --start-agent with --lane Ready (auto-
       agent projects, ungrouped cards only) starts the card's build agent the way Hari's move to Ready does.
+      --needs-hari: the triage call. no = the agent moves it to Ready itself and approves it in Review with
+      \`lanes card approve\`; yes = waits for Hari as always. Once Hari sets yes, an agent can't set it back to no.
+  lanes card approve <id>
+      Auto-approve a card in Review that doesn't need Hari: needs_hari no, a screenshot attached during this build
+      (or it entered Review with "No screenshot: …"), no open question or mockup. Moves it to Approved like his
+      Approve ("Auto-approved (doesn't need Hari): <reason>; landing on main."). Anything else: 403, wait for him.
   lanes card get <id> [--json]
   lanes card claim <id> [session-id]   Take ownership (defaults to this Claude session's ids)
   lanes card brief <id>                Starting prompt for the card's own session
@@ -152,6 +159,7 @@ function printCard(c: any) {
   const q = c.open_questions ? `  [${c.open_questions} open question${c.open_questions > 1 ? "s" : ""}]` : "";
   console.log(`#${c.id}  ${c.project} / ${c.lane}  ${c.title}${q}`);
   if (c.status) console.log(`     status: ${c.status}`);
+  if (c.needs_hari) console.log(`     needs Hari: ${c.needs_hari}${c.needs_hari_reason ? ` (${c.needs_hari_reason})` : ""}${c.needs_hari_by === "human" ? " [set by Hari]" : ""}`);
   if (c.session_id) console.log(`     session: ${c.session_id}`);
   if (c.group_key) console.log(`     group: ${c.group_key}${c.group_title ? ` (${c.group_title})` : ""}, owner ${c.group_session ?? "(no session set)"}`);
 }
@@ -296,12 +304,22 @@ switch (cmd) {
       if (str(flags.title)) patch.title = flags.title;
       if (str(flags.branch)) patch.branch = flags.branch;
       if (flags["start-agent"]) patch.start_agent = true;
+      if (flags["needs-hari"] !== undefined) {
+        const v = str(flags["needs-hari"]) ?? die("--needs-hari takes yes or no");
+        if (!/^(yes|no)$/i.test(v)) die(`--needs-hari takes yes or no, not "${v}"`);
+        patch.needs_hari = v.toLowerCase();
+      }
+      if (flags["needs-hari-reason"] !== undefined) patch.needs_hari_reason = str(flags["needs-hari-reason"]) ?? "";
       const spec = specFrom(flags);
       if (spec !== undefined) patch.spec = spec;
       if (!Object.keys(patch).length) die("nothing to update");
       const c = await req("PATCH", `/api/cards/${id}`, patch);
       asJson ? console.log(JSON.stringify(c, null, 2)) : printCard(c);
       if (!asJson && c.agent_start) console.log(c.agent_start.started ? "     agent: build run queued" : `     agent: not started (${c.agent_start.why})`);
+    } else if (sub === "approve") {
+      const id = pos[0] ?? die("usage: lanes card approve <id>");
+      const c = await req("POST", `/api/cards/${id}/approve`, {});
+      asJson ? console.log(JSON.stringify(c, null, 2)) : printCard(c);
     } else if (sub === "get") {
       const id = pos[0] ?? die("usage: lanes card get <id> [--json]");
       const c = await req("GET", `/api/cards/${id}`);
@@ -336,7 +354,7 @@ switch (cmd) {
       const id = pos[0] ?? die("usage: lanes card delete <id>");
       await req("DELETE", `/api/cards/${id}`);
       console.log(`deleted #${id}`);
-    } else die("usage: lanes card create|update|get|claim|brief|request-session|delete");
+    } else die("usage: lanes card create|update|approve|get|claim|brief|request-session|delete");
     break;
   }
 

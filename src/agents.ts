@@ -122,6 +122,10 @@ export function onOrchestratorReady(cardId: number, from: string): { started: bo
   if (!/^ready$/i.test(c.lane)) return { started: false, why: `card is in ${c.lane}, not Ready` };
   if (c.group_key) return { started: false, why: `card is in group ${c.group_key}; its owner session builds it` };
   if (!autoEnabled(store.getProject(c.project_id)!)) return { started: false, why: "auto-agents are off for this project" };
+  // Needs Hari = no: the card's own run moves it to Ready and keeps building; don't queue a second run behind it.
+  const live = latestForCard(cardId);
+  if (c.needs_hari === "no" && live && (live.state === "running" || live.state === "queued"))
+    return { started: false, why: `the card's agent is already ${live.state} and builds it (needs_hari is no)` };
   const before = store.db.query("SELECT COALESCE(MAX(id), 0) AS m FROM agents WHERE card_id = ?").get(cardId) as { m: number };
   route({ card_id: cardId, kind: "lane_moved", actor: "claude", payload: { from, to: c.lane } });
   const after = store.db.query("SELECT COALESCE(MAX(id), 0) AS m FROM agents WHERE card_id = ?").get(cardId) as { m: number };

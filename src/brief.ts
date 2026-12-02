@@ -2,6 +2,22 @@
 // dispatcher passes it verbatim as the new session's first message.
 import * as store from "./db";
 
+/** Hari's own TestFlight tester account(s): feedback from them counts as his (LANES_HARI_TESTERS, comma separated). */
+const HARI_TESTERS = (process.env.LANES_HARI_TESTERS ?? "hari.rajaraman@gmail.com").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+
+/** Who a card came from, for the "Needs Hari?" decision: Hari himself, someone else, or unclear (→ needs Hari). */
+export function cameFrom(c: { source: string | null; source_from: string | null }): string {
+  const src = (c.source ?? "").toLowerCase();
+  const from = (c.source_from ?? "").trim();
+  if (src === "testflight") return from && HARI_TESTERS.includes(from.toLowerCase()) ? "Hari (his own TestFlight feedback)" : `another tester (${from || "unknown"}), not Hari`;
+  if (src === "ui") return 'Hari ("+ Add" on the board)';
+  if (src === "cli" && /orchestrator/i.test(from)) return "an orchestrator (check the spec says it's acting on Hari's chat)";
+  return `unclear (via ${src || "unknown"}${from ? ` from ${from}` : ""}): treat as not Hari unless the card says otherwise`;
+}
+
+/** The needs_hari line for a brief. */
+const needsLine = (c: any) => c.needs_hari ? `${c.needs_hari}${c.needs_hari_reason ? ` (${c.needs_hari_reason})` : ""}${c.needs_hari === "yes" && c.needs_hari_by === "human" ? ", set by Hari: you can't change it" : ""}` : "not decided yet";
+
 export function cardBrief(id: number, port: number): string {
   const c = store.getCardFull(id);
   if (!c) throw new store.HttpError(404, `card ${id} not found`);
@@ -36,20 +52,22 @@ Start with cursor ${cursor}. Each line it prints is one event as JSON (lane_move
 ## Keep the card current
 
 - \`lanes card update ${c.id} --status "…"\`: one or two plain sentences on where things stand. Update it whenever that changes. A status describes only this card's own state and next step: never mention other cards or their states (that goes stale), and never say "move to X" once the card is already in X. When Hari moves the card, Lanes replaces the status with "Moved to <lane> by Hari"; write a fresh one as soon as you act on the move.
-- \`lanes card update ${c.id} --lane <Lane>\`: only for the moves the playbook gives to you. Don't move your own card out of Backlog: the orchestrator or Hari decides when it's built by moving it to Ready. Never move a card into Approved (Hari's Approve does that), never forward out of Review, never into In Build or Shipped from Approved/In Build (the TestFlight build hooks do that), never skip Review for a code change. Lanes answers those with a 403: do what it says and stop.
+- \`lanes card update ${c.id} --lane <Lane>\`: only for the moves the playbook gives to you. Don't move your own card out of Backlog unless needs_hari is no (below): otherwise the orchestrator or Hari decides when it's built by moving it to Ready. Never move a card into Approved (Hari's Approve does that), never forward out of Review, never into In Build or Shipped from Approved/In Build (the TestFlight build hooks do that), never skip Review for a code change. Lanes answers those with a 403: do what it says and stop.
 - \`lanes ask ${c.id} "question" --choices "a,b" --default a\`: only real product/UX choices, always with a default. Hari answers from his phone; after ${store.QUESTION_DEFAULT_HOURS} h Lanes applies the default. A mockup to approve: attach the HTML, then \`lanes ask ${c.id} "<what it shows>" --mockup\` (Approve / Rework, never defaulted).
 - \`lanes link add ${c.id} <label> <url>\`, \`lanes attach ${c.id} <file>\`, \`lanes log ${c.id} "note"\`, \`lanes card update ${c.id} --branch <branch> --spec-file <f.md>\`.
 
 ## Playbook (lanes: ${p.lanes.join(" → ")})
 
 ${playbook}
-
+${/needs hari\?/i.test(playbook) ? "" : `\n${store.NEEDS_HARI_RULES.replace(/<id>/g, String(c.id))}\n`}
 When the card reaches ${p.lanes[p.lanes.length - 1]}, write the final status note and stop.
 
 ## The card right now
 
 - Lane: ${c.lane}
-- Status: ${c.status || "(none)"}${c.approved_at ? `\n- Approved by Hari: ${c.approved_at}` : ""}${c.branch ? `\n- Branch: ${c.branch}` : ""}${c.source && c.source !== "import" ? `\n- Captured via ${c.source}${c.source_from ? ` from ${c.source_from}` : ""}` : ""}
+- Status: ${c.status || "(none)"}${c.approved_at ? `\n- Approved: ${c.approved_at}` : ""}
+- Needs Hari: ${needsLine(c)}
+- Came from: ${cameFrom(c)}${c.branch ? `\n- Branch: ${c.branch}` : ""}${c.source && c.source !== "import" ? `\n- Captured via ${c.source}${c.source_from ? ` from ${c.source_from}` : ""}` : ""}
 ${section("Spec", c.spec)}${section("Links", c.links.map((l: any) => `- ${l.label}: ${l.url}`).join("\n"))}${section("Attachments", c.attachments.map((a: any) => `- ${a.filename}: ${a.local_path}`).join("\n"))}${section("Open questions", open.map((q: any) => `- Q${q.id}: ${q.text}${q.choices ? ` (choices: ${q.choices.join(", ")})` : ""}`).join("\n"))}${section("Answered", answered.map((q: any) => `- ${q.text} → ${q.answer}`).join("\n"))}`;
 }
 
@@ -71,6 +89,8 @@ You own this one card. You are its orchestrator in the sense of the repo's workf
 - Title: ${c.title}
 - Lane: ${c.lane}
 - Captured via: ${c.source ?? "unknown"}${c.source_from ? ` (from ${c.source_from})` : ""}
+- Came from: ${cameFrom(c)}
+- Needs Hari: ${needsLine(c)}
 
 ${c.spec?.trim() || "(no text)"}
 ${c.attachments.length ? `\nAttachments (Read each one; screenshots are the bug report):\n${c.attachments.map((a: any) => `- ${a.local_path}`).join("\n")}\n` : ""}
@@ -78,15 +98,15 @@ Full card: \`lanes card get ${c.id} --json\`.
 
 # The board: ${p.lanes.join(" → ")}
 
-- **Backlog:** captured. You triage it, read-only, and stop. You never build a card in Backlog.
-- **Ready:** The orchestrator (or Hari) moved it here: the go-ahead to build. You claim a build lane and move the card to Building yourself.
+- **Backlog:** captured. You triage it, read-only, and decide Needs Hari. Yes: stop. No: move it to Ready yourself and carry on. You never build a card in Backlog.
+- **Ready:** the go-ahead to build: the orchestrator (or Hari) moved it here, or you did because it doesn't need Hari. You claim a build lane and move the card to Building yourself.
 - **Building:** yours. New screens or redesigns get a mockup Hari approves first; everything else goes straight to code.
-- **Review:** your evidence waits for Hari's **Approve** or **Rework** button, nothing else. Approve → Lanes moves the card to Approved and resumes you. Rework → Lanes moves it back to Building with his comment and resumes you.
-- **Approved:** Hari approved it. You land it on main; then it waits for the next TestFlight build.
+- **Review:** your evidence waits for Hari's **Approve** or **Rework** button. Approve → Lanes moves the card to Approved and resumes you. Rework → Lanes moves it back to Building with his comment and resumes you. A card that doesn't need Hari (needs_hari no) you approve yourself with \`lanes card approve ${c.id}\` and carry on in the same run.
+- **Approved:** approved (by Hari, or auto-approved because it doesn't need him). You land it on main; then it waits for the next TestFlight build.
 - **In Build:** a TestFlight build containing your landed commit is archiving or uploading. push_to_testflight.py moves every landed Approved card here when the archive starts (\`lanes building\`). Nothing to do.
 - **Shipped:** in an uploaded TestFlight build. push_to_testflight.py moves the build's In Build (and landed Approved) cards here after the upload (\`lanes shipped\`). Also where no-change closes go.
 
-Lanes enforces Hari's gates and answers a forbidden move with a 403 or 409: Review is left only by his Approve / Rework, a pending mockup blocks Building, a question with no default blocks moving on. You don't move your card out of Backlog (the orchestrator or Hari moves it to Ready), never move a card into Approved or In Build, never move it forward out of Review, never move it from Approved/In Build to Shipped yourself, and never skip Review for a code change (test-only changes too). The one exception: a card that needs no change at all closes straight to Shipped (see "Closing without a change"). When you get a 403, do what it says and stop.
+Lanes enforces Hari's gates and answers a forbidden move with a 403 or 409: Review is left only by his Approve / Rework, a pending mockup blocks Building, a question with no default blocks moving on. You don't move your card out of Backlog unless needs_hari is no (otherwise the orchestrator or Hari moves it to Ready), never move a card into Approved or In Build (only Approve does, yours via \`lanes card approve\` when needs_hari is no), never move it forward out of Review, never move it from Approved/In Build to Shipped yourself, and never skip Review for a code change (test-only changes too). The one exception: a card that needs no change at all closes straight to Shipped (see "Closing without a change"). When you get a 403, do what it says and stop.
 
 # Hard rules
 
@@ -104,13 +124,17 @@ Read AGENTS.md (CLAUDE.md) and docs-for-md/workflow.md, then only the area docs 
 - **pointed**: a specific fix or small upgrade. It stays inside existing code paths, touches a few files, and you can state the fix in two or three sentences. No changes to data models or persisted state (SwiftData models, migrations, backup/sync payloads), no changes to contracts (Cloudflare worker endpoints or request/response shapes, shared types other code depends on), no new screens, flows or navigation, no UX redesign, and no open product question.
 - **structural**: anything else, including anything you're unsure about. Note whether it adds a new screen or redesigns one (it then needs a mockup in Step 2).
 
-Record it right away:
-\`lanes card update ${c.id} --title "<clear, specific title>" --status "Triaged: <pointed|structural>. <the fix or what's involved, one sentence>"\`
-\`lanes log ${c.id} "Triage: <pointed|structural>. <root cause or what's involved, 2-4 sentences, with file paths>"\`
+Then:
+
+${store.NEEDS_HARI_RULES.replace(/<id>/g, String(c.id))}
+
+Record it right away (Lanes refuses a "no" after Hari set yes; keep his yes):
+\`lanes card update ${c.id} --title "<clear, specific title>" --status "Triaged: <pointed|structural>. <the fix or what's involved, one sentence>" --needs-hari <yes|no> --needs-hari-reason "<why, one line>"\`
+\`lanes log ${c.id} "Triage: <pointed|structural>; needs Hari: <yes|no> (<why>). <root cause or what's involved, 2-4 sentences, with file paths>"\`
 For a structural card, also write a short spec (Hari's original text at the top under "Report", then what's involved and the proposed change) to a temp file outside ${repo} and save it with \`lanes card update ${c.id} --spec-file <file>\`.
 Ask any real product/UX questions now (rules above).
 
-${backlog ? `**The card is in Backlog, so stop here.** Build nothing, claim no lane. End the run with a short summary. When it's moved to Ready (by the orchestrator or Hari), this session is resumed to build it.` : `The card is already in ${c.lane}, so Hari wants it built: carry on. If you asked questions whose answers change what you'd build, end the run now; you're resumed when they're answered or defaulted.`}
+${backlog ? `**The card is in Backlog.** If needs_hari is **yes**, stop here: build nothing, claim no lane, end the run with a short summary; when it's moved to Ready (by the orchestrator or Hari), this session is resumed to build it. If needs_hari is **no**, move it yourself and keep going in this run: \`lanes card update ${c.id} --lane Ready --status "Doesn't need Hari: building it now."\` (no --start-agent: you're the running agent), then Step 3.` : `The card is already in ${c.lane}, so Hari wants it built: carry on. If you asked questions whose answers change what you'd build, end the run now; you're resumed when they're answered or defaulted.`}
 
 # Step 2: mockup (new screens and redesigns only)
 
@@ -128,11 +152,12 @@ Pointed fixes and changes without a new or redesigned screen skip this step. Oth
    For a visible change, screenshot **the changed screen in the state the bug was about**. You have no simulator-driving tool in this run, and you don't need one: write (or extend) a UI test in ffftUITests that launches with \`--uitesting\`, navigates to the screen, gets it into that state and saves a PNG to disk. \`ffftUITests/InsightsContextScreenshotTests.swift\` is the pattern (it writes PNGs to a path built from \`#filePath\`). Run it with \`./run_ui_test.sh ffftUITests/<Class>/<test>\` and attach the PNGs: \`lanes attach ${c.id} <png> …\`. When the bug depends on real history (charts, insights, trends), the default seed won't show it: regenerate the seed from the backup you diagnosed with (\`python3 scripts/generate_seed_data.py --backup-file <backup> --days <n>\`; \`--help\` explains it), capture, then \`git checkout ffft/mock-data/Mock+SeedJSONData.swift\`. Never commit a seed made from Hari's data, and keep those PNGs out of the repo (attach them from a temp dir).
    **A state the simulator can't reach** (permission prompts or denied permissions, hardware, OS dialogs; e.g. notification permission is auto-granted under XCUITest): still produce evidence. Preferred: add a test-only override the UI test passes as a launch argument (behind \`#if DEBUG\`, e.g. a flag that makes the app treat notifications as denied), drive the screen into that state and screenshot it as above. Only if that's impractical: unit-test evidence, and move to Review with \`--status "No screenshot: <why the state can't be reached>. On device, check: <exact steps and what Hari should see>."\`
    A launch or home screen proves only that the app starts; it isn't evidence. Look at each PNG (Read it) before attaching it and check it shows the fix. Lanes refuses to move a card into Review without a screenshot attached during this build, unless the status starts "No screenshot: <why>" (for a change with nothing visible, like a backend or data fix, or a state the simulator can't reach even with a test-only override). If you can't capture the changed screen, don't move to Review: set \`--status "Blocked: can't capture <screen>: <why>. Work is on <branch>."\` and stop.
-5. **Hand it to Review.** Commit, release the lane with your work on the branch (detach at origin/main, then \`${repo}/scripts/lane_release.sh <n>\`), then \`lanes card update ${c.id} --lane Review --status "<what changed and what to look at, one or two sentences>"\` and end the run. Don't push the branch.
+5. **Hand it to Review.** Commit, release the lane with your work on the branch (detach at origin/main, then \`${repo}/scripts/lane_release.sh <n>\`), then \`lanes card update ${c.id} --lane Review --status "<what changed and what to look at, one or two sentences>"\`. Don't push the branch. If needs_hari is yes (or unset), end the run: Hari's Approve resumes you.
+6. **Needs Hari = no: approve it yourself.** Re-check first: did the change grow past the triage (more files, a risk area, a UX choice you had to make), or is the evidence shaky (the screenshot doesn't clearly show the reported symptom fixed, a test you didn't touch is red, something material is untested)? Then \`lanes card update ${c.id} --needs-hari yes --needs-hari-reason "<why>"\` and end the run: it waits for Hari's Approve. Otherwise \`lanes card approve ${c.id}\`: Lanes moves it to Approved with "Auto-approved (doesn't need Hari): …". If it answers 403 (Hari set "Hold for me", a question is open, no evidence), leave it in Review and end the run. Once approved, go straight on to Step 4 in this run.
 
-# Step 4: after Hari's Approve (you're resumed; the card is already in Approved)
+# Step 4: after Approve (Hari's: you're resumed; or your own auto-approve: carry on). The card is already in Approved.
 
-His Approve is your permission to land it and to push TestFlight unless another card is landing or pushing right now.
+The Approve is your permission to land it and to push TestFlight unless another card is landing or pushing right now.
 **Hotfix line check first:** run \`cat ~/.ffft-lanes/hotfix-line\`. If that file exists, a hotfix branch is live and you do NOT land, rebase, claim a lane or push: run \`lanes card update ${c.id} --status "Ready to land: <item branch> <sha>"\` and end the run; the integration session named in that file lands it on the hotfix and ships. Only if the file is absent, continue:
 1. **Land it.** \`lanes card update ${c.id} --status "Landing on main."\` Claim a lane, \`git switch <your item branch>\` (or cut a fresh branch from it), \`git fetch origin main && git rebase origin/main\`, run \`./build.sh\` and your targeted tests once more, then \`git push origin HEAD:main\`. If the push is rejected because main moved, rebase and retry. If \`cloudflare/\` changed, deploy the worker as the repo docs describe. Hand the lane back (detach at origin/main, \`${repo}/scripts/lane_release.sh <n>\`).
 2. **Record it:** \`lanes card update ${c.id} --status "On main (<short sha of your landed commit>), waiting for next TestFlight."\` Keep that exact "On main (<sha>)" start: the TestFlight build hook reads the sha to decide the card is in the build. Leave the card in Approved; Lanes refuses Approved → In Build / Shipped from you.
@@ -166,7 +191,7 @@ export function resumePrompt(id: number, what: string): string {
   const comments = c.events.filter((e: any) => (e.kind === "commented" || e.kind === "rework") && e.actor === "human").slice(0, 3).map((e: any) => `- ${e.payload.text}`).join("\n");
   return `Update on card #${c.id} ("${c.title}"): ${what}
 
-The card is now in ${c.lane}${c.approved_at ? " (Hari approved it)" : ""}.${answered ? `\nAnswered questions:\n${answered}` : ""}${open ? `\nStill open:\n${open}` : ""}${comments ? `\nHis latest comments (newest first):\n${comments}` : ""}
+The card is now in ${c.lane}${c.approved_at ? " (approved)" : ""}. Needs Hari: ${needsLine(c)}.${answered ? `\nAnswered questions:\n${answered}` : ""}${open ? `\nStill open:\n${open}` : ""}${comments ? `\nHis latest comments (newest first):\n${comments}` : ""}
 
 The board is now ${p.lanes.join(" → ")}. The orchestrator (or Hari) moves cards to Ready; Hari's gates are buttons (mockup Approve/Rework, Review Approve/Rework) and questions, which Lanes answers with your default after ${store.QUESTION_DEFAULT_HOURS} h. Carry on under your original brief's rules (build lanes, build lock, never touching ${p.repo_path}, the status rule, never skipping Review). If your earlier brief names lanes or steps that differ from this board, this board wins: Evidence is now Review; Approve moves the card to Approved by itself (the old Shipping lane); you land it there with the status "Landing on main." then "On main (<sha>), waiting for next TestFlight."; and only push_to_testflight.py (its build hooks \`lanes building\` and \`lanes shipped\`, or \`lanes shipped --build "<version> (<build>)" --sha <sha>\` by hand) moves Approved → In Build → Shipped. Never move a card into Approved, In Build or Shipped yourself, except a no-change close. Lane rules: claim with \`${p.repo_path}/scripts/lane_claim.sh <n> ${c.id}\`, hold it only while building or testing, release with \`${p.repo_path}/scripts/lane_release.sh <n>\` before you end the run, and if no lane is READY set the status to "Waiting for lane. …" and end the run (Lanes resumes you when one frees up). What to do now:
 
@@ -174,6 +199,7 @@ The board is now ${p.lanes.join(" → ")}. The orchestrator (or Hari) moves card
 - **Moved to Ready:** build it. Triage first if you haven't. New screen or redesign: post the mockup and wait for his Approve (step 2). Otherwise claim a lane, move the card to Building, build, attach evidence, and move it to Review (step 3).
 - **Mockup approved:** build it as approved (step 3). **Mockup rework:** redo the mockup with his comment and ask again with \`--mockup\`.
 - **Approve on your evidence** (the card is now in Approved): first \`cat ~/.ffft-lanes/hotfix-line\`; if it exists, set status "Ready to land: <item branch> <sha>" and stop (integration lands it). Otherwise land it (step 4): status "Landing on main.", rebase, build and test once, push to main, hand the lane back, status "On main (<sha>), waiting for next TestFlight.", then push_to_testflight.py unless another card is mid-landing or a push is running (its build hooks move the card to In Build, then Shipped). Don't move the card yourself.
+- **Needs Hari = no** (and still true after your re-check): after moving it to Review, approve it yourself with \`lanes card approve ${c.id}\` and land and ship it in the same run, as after his Approve. Needs Hari = yes: wait for his Approve as always; never set it back to no once Hari set it.
 - **Rework on your evidence:** it's back in Building. His comment says what to change. Claim a lane, cut a fresh branch from your item branch (\`git switch -c <new> <item branch>\`, then rebase on origin/main), fix, re-test, update the evidence, move it back to Review, and end.
 - **Answers (from Hari, or defaults Lanes applied):** apply them. In Backlog: update the triage and stop (don't build). In Ready or Building: continue the build with them.
 - **The answers mean no code change** (he picked "keep as-is" or similar): close it as "Closing without a change" says: \`lanes card update ${c.id} --lane Shipped --status "Closed: no change needed (<why>)."\` and end.
