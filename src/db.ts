@@ -792,7 +792,24 @@ export function comment(cardId: number, text: string, actor: Actor) {
 
 // ---------- attachments ----------
 export type Attachment = { id: number; card_id: number; filename: string; mime: string; path: string; size: number; created_at: string; url: string; local_path: string };
-const rowToAttachment = (r: any): Attachment => ({ ...r, url: `/api/attachments/${r.id}`, local_path: join(DATA_DIR, r.path) });
+const isHtml = (mime: string) => /^text\/html\b/i.test(mime);
+// HTML URLs carry a version: responses are cached as immutable, and v2 changed the HTML sandbox header.
+const rowToAttachment = (r: any): Attachment => ({ ...r, url: `/api/attachments/${r.id}${isHtml(r.mime) ? "?v=2" : ""}`, local_path: join(DATA_DIR, r.path) });
+
+/**
+ * Response headers for an attachment. Everything is sandboxed (unique opaque origin, no same-origin access to Lanes
+ * or its API). HTML mockups may run their own scripts, since many build their DOM in JS, but still get no
+ * allow-same-origin, no network requests (connect-src 'none') and no form posts.
+ */
+export function attachmentHeaders(a: { mime: string; filename: string }): Record<string, string> {
+  return {
+    "content-type": a.mime,
+    "content-disposition": `inline; filename="${a.filename}"`,
+    "cache-control": "private, max-age=31536000, immutable",
+    "x-content-type-options": "nosniff",
+    "content-security-policy": isHtml(a.mime) ? "sandbox allow-scripts; connect-src 'none'; form-action 'none'" : "sandbox",
+  };
+}
 
 export function listAttachments(cardId: number): Attachment[] {
   return db.query("SELECT * FROM attachments WHERE card_id = ? ORDER BY id").all(cardId).map(rowToAttachment);

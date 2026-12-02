@@ -248,15 +248,7 @@ async function api(req: Request, url: URL): Promise<Response> {
     if (!a) throw new store.HttpError(404, "attachment not found");
     const f = Bun.file(a.local_path);
     if (!(await f.exists())) throw new store.HttpError(410, "attachment file missing on disk");
-    return new Response(f, {
-      headers: {
-        "content-type": a.mime,
-        "content-disposition": `inline; filename="${a.filename}"`,
-        "cache-control": "private, max-age=31536000, immutable",
-        "x-content-type-options": "nosniff",
-        "content-security-policy": "sandbox", // never run anything a file might contain
-      },
-    });
+    return new Response(f, { headers: store.attachmentHeaders(a) });
   }
 
   // Card groups: one owner session gets the events of several cards; their own agents never run.
