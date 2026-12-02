@@ -177,9 +177,27 @@ function routeGroup(e: { card_id: number | null; kind: string; actor: string; pa
   const last = lastGroupSession(key);
   if (!last) {
     if (e.kind === "lane_moved" && /^ready$/i.test(e.payload.to)) enqueueGroup(key, "ready", e.actor as store.Actor);
+    else if (e.kind.startsWith("answered") && answersReleaseGroup(key)) enqueueGroup(key, "answers", "human");
     return;
   }
   queueGroupResume(key, last, `#${c.id} ${reasonOf(e)}`, `card #${c.id} ("${c.title}"): ${describe(e)}`);
+}
+
+/**
+ * A consolidated group held in Backlog only for Hari's questions: once he has answered every one, his answers are the
+ * go-ahead. Move its cards to Ready (system) and let the caller start the group agent. Returns whether it did.
+ */
+export function answersReleaseGroup(key: string): boolean {
+  const g = store.getGroup(key);
+  if (!g?.cards.length) return false;
+  const cards = g.cards.map((x: any) => store.getCard(x.id)!).filter(Boolean);
+  if (cards.some((c) => !/^backlog$/i.test(c.lane) || c.open_questions > 0 || c.open_mockups > 0)) return false;
+  if (cards.some((c) => c.burst_id && store.getBurst(c.burst_id)?.state !== "done")) return false;
+  for (const c of cards) {
+    store.updateCard(c.id, { lane: "Ready", status: "Hari answered every question; the group agent builds it." }, "system");
+    store.addCardEvent(c.id, "commented", "system", { text: `Released group ${key}: every question answered, so Hari's answers are the go-ahead.` });
+  }
+  return true;
 }
 
 /** Queue a resume of the card's session, replacing one still waiting in the queue (one run carries the latest state). */
