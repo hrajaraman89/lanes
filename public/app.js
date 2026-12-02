@@ -403,8 +403,10 @@ function yourMove(c) {
   // In Review, only screenshots from this build: the bug report's own screenshot isn't evidence.
   const since = review && c.evidence_since ? c.evidence_since : "";
   const images = c.attachments.filter((a) => a.mime.startsWith("image/") && a.created_at >= since).slice(-4);
+  // Evidence videos (motion/interaction fixes) from this build: played inline.
+  const videos = c.attachments.filter((a) => a.mime.startsWith("video/") && a.created_at >= since).slice(-2);
   // Mockups, reports and other files Claude attached (newest first): the thing to review.
-  const docs = c.attachments.filter((a) => !a.mime.startsWith("image/")).reverse();
+  const docs = c.attachments.filter((a) => !a.mime.startsWith("image/") && !a.mime.startsWith("video/")).reverse();
   const latest = c.events.find((e) => e.actor !== "human" && (e.kind === "commented" || (e.kind === "updated" && e.payload.status)));
   const latestText = latest ? (latest.kind === "commented" ? latest.payload.text : latest.payload.status) : c.status;
   const latestHTML = (latest ? (latest.kind === "commented" ? latest.payload.text_html : latest.payload.status_html) : c.status_html) || esc(latestText || "");
@@ -415,6 +417,7 @@ function yourMove(c) {
     ${relevant.length ? `<div class="ym-links">${relevant.map((l, k) => `<a class="btn ${k === 0 ? "primary" : ""}" href="${esc(l.url)}" target="_blank" rel="noopener">Open ${esc(l.label)} ↗</a>`).join("")}</div>` : ""}
     ${docs.length ? `<div class="ym-links">${docs.map((a, k) => `<a class="btn ${k === 0 && !relevant.length ? "primary" : ""}" href="${fileURL(a)}" target="_blank" rel="noopener">${/html/.test(a.mime) ? "Open mockup" : "Open"} · ${esc(a.filename)} ↗</a>`).join("")}</div>` : ""}
     ${images.length ? `<div class="ym-shots">${images.map((a) => `<a href="${fileURL(a)}" target="_blank" rel="noopener"><img src="${fileURL(a)}" alt="${esc(a.filename)}" loading="lazy"></a>`).join("")}</div>` : ""}
+    ${videos.length ? `<div class="ym-videos">${videos.map((a) => `<video class="att-video" src="${fileURL(a)}" controls playsinline preload="metadata"></video>`).join("")}</div>` : ""}
     ${latestText ? `<div class="ym-latest"><span class="ym-label">Latest${latest ? ` · ${ago(latest.created_at)}` : ""}</span><div class="md">${latestHTML}</div></div>` : ""}
     ${mockups.map((q) => `<div class="ym-note">${esc(q.text)}</div><div class="ym-actions">
         <button class="btn primary" data-mockup-approve="${q.id}">Approve mockup</button>
@@ -571,6 +574,8 @@ function renderDetail() {
     ${c.attachments.length ? `<section class="block"><h3>Attachments</h3><div class="atts">
       ${c.attachments.map((a) => a.mime.startsWith("image/")
         ? `<a href="${fileURL(a)}" target="_blank" rel="noopener"><img src="${fileURL(a)}" alt="${esc(a.filename)}" loading="lazy"></a>`
+        : a.mime.startsWith("video/")
+        ? `<video class="att-video" src="${fileURL(a)}" controls playsinline preload="metadata"></video>`
         : `<a class="file" href="${fileURL(a)}" target="_blank" rel="noopener">${esc(a.filename)}</a>`).join("")}
     </div></section>` : ""}
     ${c.spec ? `<section class="block"><h3>${c.source && c.source !== "import" ? "Note" : "Spec"}</h3><div class="spec">${c.spec_html}</div></section>` : ""}

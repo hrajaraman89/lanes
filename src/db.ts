@@ -1312,7 +1312,7 @@ export function getAttachment(id: number): Attachment | null {
   return r ? rowToAttachment(r) : null;
 }
 
-const MIME_EXT: Record<string, string> = { "image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp", "image/heic": "heic", "application/pdf": "pdf", "text/plain": "txt" };
+const MIME_EXT: Record<string, string> = { "image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp", "image/heic": "heic", "video/mp4": "mp4", "video/quicktime": "mov", "application/pdf": "pdf", "text/plain": "txt" };
 
 /** Writes files to data/attachments/<card>/ and records them. Emits one event unless quiet. */
 export async function addAttachments(cardId: number, files: File[], actor: Actor, quiet = false): Promise<Attachment[]> {
