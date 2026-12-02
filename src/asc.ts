@@ -54,8 +54,13 @@ export class AscError extends Error {
 }
 
 export async function ascGet(cfg: AscConfig, pathOrUrl: string): Promise<any> {
+  return ascRequest(cfg, "GET", pathOrUrl);
+}
+
+/** Any App Store Connect API call (GET, DELETE, …). Throws AscError on a non-2xx answer. */
+export async function ascRequest(cfg: AscConfig, method: string, pathOrUrl: string): Promise<any> {
   const url = pathOrUrl.startsWith("http") ? pathOrUrl : `https://api.appstoreconnect.apple.com${pathOrUrl}`;
-  const res = await fetch(url, { headers: { authorization: `Bearer ${await token(cfg)}` } });
+  const res = await fetch(url, { method, headers: { authorization: `Bearer ${await token(cfg)}` } });
   const text = await res.text();
   if (!res.ok) {
     let detail = text.slice(0, 300);

@@ -1,5 +1,6 @@
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
+import * as feedback from "./feedback";
 import * as store from "./db";
 import { renderMarkdown } from "./md";
 import { advertise } from "./mdns";
@@ -98,7 +99,9 @@ async function api(req: Request, url: URL): Promise<Response> {
   }
   if ((r = p.match(/^\/api\/projects\/([^/]+)\/shipped$/)) && m === "POST") {
     const b = await body(req);
-    return json(store.markShipped(decodeURIComponent(r[1]), String(b.build ?? ""), b.sha ?? null));
+    const out = store.markShipped(decodeURIComponent(r[1]), String(b.build ?? ""), b.sha ?? null);
+    void feedback.afterShipped(out.project, out.feedback); // App Store Connect side, opt-in and best-effort: never delays or fails the hook
+    return json(out);
   }
 
   if (p === "/api/cards" && m === "GET") {
@@ -284,6 +287,8 @@ async function api(req: Request, url: URL): Promise<Response> {
   if ((r = p.match(/^\/api\/cards\/(\d+)\/agent\/stop$/)) && m === "POST") return json(agents.stop(Number(r[1])));
   if ((r = p.match(/^\/api\/cards\/(\d+)\/agent\/log$/)) && m === "GET")
     return json(agents.readableLog(Number(r[1]), Number(url.searchParams.get("agent")) || undefined, Number(url.searchParams.get("max")) || 300));
+  if ((r = p.match(/^\/api\/projects\/([^/]+)\/resolve-feedback$/)) && m === "POST")
+    return json(store.setResolveFeedback(decodeURIComponent(r[1]), String((await body(req)).mode ?? "")));
   if ((r = p.match(/^\/api\/projects\/([^/]+)\/auto$/)) && m === "POST")
     return json(agents.setAuto(decodeURIComponent(r[1]), !!(await body(req)).enabled));
 

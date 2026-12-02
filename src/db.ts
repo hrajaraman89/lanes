@@ -110,6 +110,7 @@ addColumn("questions", "default_answer", "TEXT");    // applied by Lanes after Q
 addColumn("questions", "answered_by", "TEXT");       // human | system (default applied) | claude
 addColumn("cards", "archived_at", "TEXT");           // set when Hari archives a card: hidden from the board, no agent runs
 addColumn("cards", "group_key", "TEXT");             // card_groups.key: one owner session gets this card's events, no per-card agent
+addColumn("cards", "feedback_resolved", "TEXT");     // TestFlight feedback card: the build it shipped in ("2.22.0 (104)")
 db.exec(`
 CREATE TABLE IF NOT EXISTS card_groups (
   id INTEGER PRIMARY KEY,
@@ -208,7 +209,7 @@ export type Card = {
   lane: string; session_id: string | null; status: string; branch: string | null; source: string | null;
   source_from: string | null; session_requested_at: string | null; position: number; created_at: string; updated_at: string;
   approved_at: string | null; archived_at: string | null; open_questions: number; open_mockups: number; attachment_count: number;
-  group_key: string | null; group_title: string | null; group_session: string | null;
+  group_key: string | null; group_title: string | null; group_session: string | null; feedback_resolved: string | null;
 };
 const CARD_SELECT = `
   SELECT c.*, p.name AS project, p.key AS project_key,
@@ -511,7 +512,53 @@ function buildHookSetup(projectRef: string, build: string, sha?: string | null) 
   return { p, label, buildSha, inBuild };
 }
 
-type HookResult = { project: string; build: string; build_sha: string; moved: { id: number; title: string; sha: string; from: string }[]; kept: { id: number; title: string; why: string; lane: string }[] };
+// ---------- TestFlight feedback cards: resolved once the fix is in an uploaded build ----------
+/** The App Store Connect submission behind a card the TestFlight import made (key tf-shot-<id> / tf-crash-<id>). */
+export function feedbackOf(key: string | null | undefined): { id: string; type: "betaFeedbackScreenshotSubmissions" | "betaFeedbackCrashSubmissions" } | null {
+  const m = (key ?? "").match(/^tf-(shot|crash)-(.+)$/);
+  if (!m) return null;
+  return { id: m[2], type: m[1] === "shot" ? "betaFeedbackScreenshotSubmissions" : "betaFeedbackCrashSubmissions" };
+}
+
+/** What `lanes shipped` does to App Store Connect feedback: "off" (default, never touched) or "delete" (Hari's opt-in). */
+export function resolveFeedbackMode(p: Project): "off" | "delete" {
+  return (p.meta as any).resolve_feedback === "delete" ? "delete" : "off";
+}
+
+export function setResolveFeedback(ref: string, mode: string) {
+  const p = getProject(ref);
+  if (!p) throw new HttpError(404, `project ${ref} not found`);
+  if (mode !== "off" && mode !== "delete") throw new HttpError(400, `resolve-feedback is "off" or "delete", not "${mode}"`);
+  const { resolve_feedback: _old, ...rest } = p.meta as any;
+  upsertProject(p.key, undefined, undefined, { meta: (mode === "delete" ? { ...rest, resolve_feedback: "delete" } : rest) as any });
+  return { project: p.key, resolve_feedback: mode };
+}
+
+/**
+ * Marks a TestFlight-feedback card resolved in `build` (an uploaded build): sets the "Resolved in TestFlight …" marker
+ * and logs it on the card (actor=system, so no agent wakes). Idempotent per build. Returns false for other cards.
+ */
+export function markFeedbackResolved(cardId: number, build: string): boolean {
+  const c = getCard(cardId);
+  const fb = feedbackOf(c?.key);
+  if (!c || !fb || c.feedback_resolved === build) return false;
+  const p = getProject(c.project_id)!;
+  const asc = resolveFeedbackMode(p) === "delete"
+    ? "Lanes is deleting the submission in App Store Connect (project setting resolve_feedback=delete)."
+    : "App Store Connect has no resolved state for beta feedback (only delete), so it's left there untouched.";
+  db.transaction(() => {
+    db.query("UPDATE cards SET feedback_resolved = ?, updated_at = ? WHERE id = ?").run(build, now(), cardId);
+    addEvent(cardId, "feedback_resolved", "system", { build, feedback_id: fb.id, feedback_type: fb.type });
+    addEvent(cardId, "commented", "system", { text: `Resolved in TestFlight ${build}: this TestFlight feedback (${fb.id}) is fixed in that build. ${asc}` });
+  })();
+  return true;
+}
+
+type HookResult = {
+  project: string; build: string; build_sha: string;
+  moved: { id: number; title: string; sha: string; from: string }[]; kept: { id: number; title: string; why: string; lane: string }[];
+  feedback?: { id: number; feedback_id: string; feedback_type: string }[];
+};
 
 function runBuildHook(
   projectRef: string, build: string, sha: string | null | undefined, fromLanes: string[], toLane: (p: Project) => string | undefined,
@@ -558,8 +605,18 @@ export function markBuilding(projectRef: string, build: string, sha?: string | n
  * their cards.) Recorded as actor=system. Cards still landing, or landed after the build's commit, stay put.
  */
 export function markShipped(projectRef: string, build: string, sha?: string | null) {
-  return runBuildHook(projectRef, build, sha, [IN_BUILD, APPROVED], (p) => p.lanes[p.lanes.length - 1],
+  const r = runBuildHook(projectRef, build, sha, [IN_BUILD, APPROVED], (p) => p.lanes[p.lanes.length - 1],
     (l) => `In TestFlight build ${l}.`, "shipped");
+  // TestFlight feedback the build fixes: resolved now that it's uploaded (never at Approve or In Build). Best-effort.
+  r.feedback = [];
+  for (const m of r.moved) {
+    try {
+      if (!markFeedbackResolved(m.id, r.build)) continue;
+      const fb = feedbackOf(getCard(m.id)!.key)!;
+      r.feedback.push({ id: m.id, feedback_id: fb.id, feedback_type: fb.type });
+    } catch (e) { console.error(`feedback marker for #${m.id} failed:`, e); }
+  }
+  return r;
 }
 
 /** Rework: back to the build lane with Hari's comment; the agent reworks it and returns it to Review. */

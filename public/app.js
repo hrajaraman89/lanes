@@ -206,6 +206,7 @@ function stateChip(c) {
   if (lane === "review" && !c.approved_at && !busy) return ["Waiting on you", "you"];
   if (lane === "approved" || lane === "shipping") return /^On main \(/i.test(s) ? ["On main · next TestFlight", "ok"] : /^Ready to land/i.test(s) ? ["Ready to land", "agent"] : ["Approved · landing", "agent"];
   if (lane === "in build") return ["Uploading to TestFlight", "agent"];
+  if (lane === "shipped" && c.feedback_resolved) return [`Resolved in TestFlight ${c.feedback_resolved}`, "ok"];
   if (lane === "shipped") return /^Closed:/i.test(s) ? ["Closed", "muted"] : /^In TestFlight/i.test(s) ? ["In TestFlight", "ok"] : null;
   if (c.agent_state === "queued") return ["Queued", "agent"];
   if (c.agent_state === "running") {
@@ -475,6 +476,7 @@ const KIND_TEXT = {
   approved: () => `<b>approved</b> the evidence`,
   archived: (p) => `<b>archived</b> the card${p.reason ? `: ${esc(p.reason)}` : ""}`,
   unarchived: (p) => `<b>unarchived</b> it to ${esc(p.to)}`,
+  feedback_resolved: (p) => `resolved this TestFlight feedback in build <b>${esc(p.build)}</b>`,
   in_build: (p) => `put it in TestFlight build <b>${esc(p.build)}</b> (uploading)`,
   shipped: (p) => `included it in TestFlight build <b>${esc(p.build)}</b>`,
   rework: (p) => `asked for <b>rework</b>:<span class="txt">${esc(p.text)}</span>`,
@@ -521,7 +523,7 @@ function renderDetail() {
     <div class="d-head"><button class="back" data-close>‹ ${esc(c.project)}</button><span class="spacer"></span>
       ${next ? `<button class="btn small primary" data-move="${esc(next)}">Move to ${esc(next)} →</button>` : ""}</div>
     <h1 id="d-title">${esc(c.title)}</h1>
-    <div class="d-sub"><span class="chip">${esc(c.lane)}</span>${groupChip(c)}<span>#${c.id}</span><span>updated ${ago(c.updated_at)}</span>${c.attachments.length ? `<span>· ${c.attachments.length} file${c.attachments.length > 1 ? "s" : ""}</span>` : ""}
+    <div class="d-sub"><span class="chip">${esc(c.lane)}</span>${c.feedback_resolved ? `<span class="chip ok" title="TestFlight feedback fixed in this uploaded build">Resolved in TestFlight ${esc(c.feedback_resolved)}</span>` : ""}${groupChip(c)}<span>#${c.id}</span><span>updated ${ago(c.updated_at)}</span>${c.attachments.length ? `<span>· ${c.attachments.length} file${c.attachments.length > 1 ? "s" : ""}</span>` : ""}
       ${c.source && c.source !== "import" ? `<span>· via ${esc(c.source)}${c.source_from ? ` from ${esc(c.source_from)}` : ""}</span>` : ""}
       ${c.branch ? `<span class="session">${esc(c.branch)}</span>` : ""}</div>
     ${c.archived_at ? `<section class="yourmove archived-note"><div class="ym-head">Archived <span class="ym-why">${ago(c.archived_at)}</span></div>

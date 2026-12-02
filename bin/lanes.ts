@@ -12,6 +12,10 @@ const HELP = `lanes: read and write the Lanes board (server at ${BASE})
   lanes project add <key> [--name "Display name"] [--repo PATH] [--lanes A,B,C] [--build-lanes 3]
   lanes project list [--json]
   lanes project playbook <key> [--file f.md | --reset] [--session-lane Ready]
+  lanes project set <key> --resolve-feedback off|delete
+      What \`lanes shipped\` does to App Store Connect when it ships a TestFlight-feedback card (tf-shot-/tf-crash-).
+      Always: the card gets "Resolved in TestFlight <build>" and a log line. off (default): App Store Connect is
+      untouched (its beta feedback has no resolved state). delete: also DELETEs the submission there (destroys it).
       Print or set what each lane means for the card sessions (markdown).
 
   lanes card create --project P --title T [--lane L] [--spec-file f.md | --spec TEXT]
@@ -262,7 +266,12 @@ switch (cmd) {
       if (!flags.on && !flags.off) die("pass --on or --off");
       const r = await req("POST", `/api/projects/${encodeURIComponent(key)}/auto`, { enabled: !!flags.on });
       console.log(`auto-agents ${r.enabled ? "on" : "off"} for ${r.project}`);
-    } else die("usage: lanes project add|list|playbook|auto");
+    } else if (sub === "set") {
+      const key = pos[0] ?? die("usage: lanes project set <key> --resolve-feedback off|delete");
+      const mode = str(flags["resolve-feedback"]) ?? die("pass --resolve-feedback off|delete");
+      const r = await req("POST", `/api/projects/${encodeURIComponent(key)}/resolve-feedback`, { mode });
+      console.log(`${r.project}: resolve-feedback ${r.resolve_feedback}`);
+    } else die("usage: lanes project add|list|playbook|auto|set");
     break;
   }
 

@@ -107,3 +107,47 @@ Never move a card into Shipping, never forward out of Review, never Shipping →
     expect(store.DEFAULT_LANES).toEqual(["Backlog", "Ready", "Building", "Review", "Approved", "In Build", "Shipped"]);
   });
 });
+
+describe("TestFlight feedback resolved on ship", () => {
+  test("only `shipped` marks a tf-shot card resolved; In Build doesn't; ASC is untouched by default", async () => {
+    const f = commit("feedback");
+    const c = store.createCard({ project: "hooks", title: "tf feedback", lane: "Review", key: "tf-shot-ABC123" } as any, "human");
+    store.approveCard(c.id, "human");
+    store.updateCard(c.id, { status: `On main (${f}), waiting for next TestFlight.` }, "claude");
+    store.markBuilding("hooks", "2.22.0 (200)", f);
+    expect(store.getCard(c.id)!.feedback_resolved).toBeNull();
+
+    const r = store.markShipped("hooks", "2.22.0 (200)", f);
+    expect(r.feedback).toEqual([{ id: c.id, feedback_id: "ABC123", feedback_type: "betaFeedbackScreenshotSubmissions" }]);
+    const full = store.getCardFull(c.id)!;
+    expect(full.feedback_resolved).toBe("2.22.0 (200)");
+    const note = full.events.find((e: any) => e.kind === "commented")!;
+    expect(note.actor).toBe("system");
+    expect(note.payload.text).toMatch(/^Resolved in TestFlight 2\.22\.0 \(200\).*untouched/);
+
+    // Off by default: afterShipped never calls App Store Connect (a fake config would throw if it tried).
+    const feedback = await import("../src/feedback");
+    const before = store.getCardFull(c.id)!.events.length;
+    await feedback.afterShipped("hooks", r.feedback, { issuerId: "x", keyId: "x", keyPath: "/nonexistent" });
+    expect(store.getCardFull(c.id)!.events.length).toBe(before);
+    expect(store.markFeedbackResolved(c.id, "2.22.0 (200)")).toBe(false); // idempotent
+  });
+
+  test("delete mode is opt-in; a failed delete only logs, never throws", async () => {
+    expect(store.resolveFeedbackMode(store.getProject("hooks")!)).toBe("off");
+    store.setResolveFeedback("hooks", "delete");
+    const c = store.createCard({ project: "hooks", title: "tf crash", key: "tf-crash-XYZ" } as any, "human");
+    const feedback = await import("../src/feedback");
+    await feedback.afterShipped("hooks", [{ id: c.id, feedback_id: "XYZ", feedback_type: "betaFeedbackCrashSubmissions" }], null);
+    const last = store.getCardFull(c.id)!.events.find((e: any) => e.kind === "commented")!;
+    expect(last.payload.text).toMatch(/Couldn't delete TestFlight feedback XYZ.*no API key/);
+    store.setResolveFeedback("hooks", "off");
+    expect(store.resolveFeedbackMode(store.getProject("hooks")!)).toBe("off");
+    expect(() => store.setResolveFeedback("hooks", "yes")).toThrow(/off" or "delete/);
+  });
+
+  test("non-feedback cards get no marker", () => {
+    expect(store.feedbackOf("tf-shot-A")).toEqual({ id: "A", type: "betaFeedbackScreenshotSubmissions" });
+    expect(store.feedbackOf("ffft-12")).toBeNull();
+  });
+});

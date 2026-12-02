@@ -226,6 +226,7 @@ section.block > h3 { font-size: 12px; text-transform: uppercase; letter-spacing:
 /* ---------- auto-agent ---------- */
 .chip.agent { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--ink); }
 .chip.agent.failed, .chip.agent.timed_out { background: var(--warn-bg); color: var(--warn); }
+.chip.ok { background: color-mix(in srgb, #2e9d5b 18%, transparent); color: var(--ink); }
 .agentbox { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; }
 .agentbox .d-sub { gap: 8px; }
 .agentbox .spacer { flex: 1; }
