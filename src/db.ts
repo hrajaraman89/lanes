@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { mkdirSync } from "node:fs";
+import { copyFileSync, mkdirSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
 
 export const DEFAULT_LANES = ["Backlog", "Ready", "Building", "Review", "Approved", "In Build", "Shipped"];
@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS attachments (
 );
 CREATE TABLE IF NOT EXISTS agents (
   id INTEGER PRIMARY KEY,
-  card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+  card_id INTEGER REFERENCES cards(id) ON DELETE CASCADE, -- NULL for a group run (group_key) or a consolidation run (burst_id)
   state TEXT NOT NULL DEFAULT 'queued',
   session_uuid TEXT, pid INTEGER, log_path TEXT, reason TEXT, summary TEXT,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
@@ -84,6 +84,35 @@ CREATE INDEX IF NOT EXISTS idx_events_card ON events(card_id);
 CREATE INDEX IF NOT EXISTS idx_events_actor ON events(actor, id);
 CREATE INDEX IF NOT EXISTS idx_attachments_card ON attachments(card_id);
 `);
+
+// Agents: card_id became nullable (group runs and consolidation runs belong to a group / a burst, not one card).
+MIGRATE_AGENTS: {
+  for (const [col, def] of [["resume_uuid", "TEXT"], ["prompt", "TEXT"], ["group_key", "TEXT"], ["burst_id", "INTEGER"]]) {
+    const cols = db.query("PRAGMA table_info(agents)").all() as { name: string }[];
+    if (!cols.some((c) => c.name === col)) db.exec(`ALTER TABLE agents ADD COLUMN ${col} ${def}`);
+  }
+  const cardCol = (db.query("PRAGMA table_info(agents)").all() as { name: string; notnull: number }[]).find((c) => c.name === "card_id");
+  if (!cardCol?.notnull) break MIGRATE_AGENTS;
+  const cols = "id, card_id, state, session_uuid, pid, log_path, reason, summary, created_at, started_at, ended_at, resume_uuid, prompt, group_key, burst_id";
+  db.exec("PRAGMA foreign_keys = OFF");
+  db.transaction(() => {
+    db.exec(`CREATE TABLE agents_new (
+      id INTEGER PRIMARY KEY,
+      card_id INTEGER REFERENCES cards(id) ON DELETE CASCADE,
+      state TEXT NOT NULL DEFAULT 'queued',
+      session_uuid TEXT, pid INTEGER, log_path TEXT, reason TEXT, summary TEXT,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+      started_at TEXT, ended_at TEXT, resume_uuid TEXT, prompt TEXT, group_key TEXT, burst_id INTEGER
+    )`);
+    db.exec(`INSERT INTO agents_new (${cols}) SELECT ${cols} FROM agents`);
+    db.exec("DROP TABLE agents");
+    db.exec("ALTER TABLE agents_new RENAME TO agents");
+  })();
+  db.exec("PRAGMA foreign_keys = ON");
+}
+db.exec(`CREATE INDEX IF NOT EXISTS idx_agents_card ON agents(card_id);
+CREATE INDEX IF NOT EXISTS idx_agents_state ON agents(state);
+CREATE INDEX IF NOT EXISTS idx_agents_group ON agents(group_key);`);
 
 CREATE_SEQ: {
   db.exec("CREATE TABLE IF NOT EXISTS seq (name TEXT PRIMARY KEY, value INTEGER NOT NULL)");
@@ -114,6 +143,24 @@ addColumn("cards", "feedback_resolved", "TEXT");     // TestFlight feedback card
 addColumn("cards", "needs_hari", "TEXT");            // 'yes' | 'no' | NULL (undecided): does this card need Hari's Ready move and Approve?
 addColumn("cards", "needs_hari_reason", "TEXT");     // why, one line (shown on the card page)
 addColumn("cards", "needs_hari_by", "TEXT");         // actor that last set needs_hari: human = Hari's call, which an agent can't lower
+addColumn("cards", "submitted_at", "TEXT");          // when the sender sent it: TestFlight's "Sent" time, else created_at
+addColumn("cards", "burst_id", "INTEGER");           // bursts.id: the burst of feedback this Backlog card arrived in
+db.exec(`
+CREATE TABLE IF NOT EXISTS bursts (
+  id INTEGER PRIMARY KEY,
+  project_id INTEGER NOT NULL REFERENCES projects(id),
+  source TEXT NOT NULL,             -- "<source>:<sender>", e.g. "testflight:someone@example.com"
+  cards TEXT NOT NULL DEFAULT '[]', -- JSON array of card ids
+  first_at TEXT NOT NULL,           -- earliest submission
+  last_at TEXT NOT NULL,            -- newest submission
+  settles_at TEXT NOT NULL,         -- last_at + LANES_SETTLE_MIN
+  state TEXT NOT NULL DEFAULT 'open', -- open | consolidating | done
+  summary TEXT,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  closed_at TEXT, done_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_bursts_open ON bursts(project_id, source, state);
+`);
 db.exec(`
 CREATE TABLE IF NOT EXISTS card_groups (
   id INTEGER PRIMARY KEY,
@@ -214,15 +261,17 @@ export type Card = {
   approved_at: string | null; archived_at: string | null; open_questions: number; open_mockups: number; attachment_count: number;
   group_key: string | null; group_title: string | null; group_session: string | null; feedback_resolved: string | null;
   needs_hari: "yes" | "no" | null; needs_hari_reason: string | null; needs_hari_by: Actor | null;
+  submitted_at: string | null; burst_id: number | null; burst_state: string | null; burst_settles_at: string | null;
+  agent_state?: string | null;
 };
 const CARD_SELECT = `
   SELECT c.*, p.name AS project, p.key AS project_key,
     (SELECT COUNT(*) FROM questions q WHERE q.card_id = c.id AND q.answer IS NULL) AS open_questions,
     (SELECT COUNT(*) FROM questions q WHERE q.card_id = c.id AND q.answer IS NULL AND q.kind = 'mockup') AS open_mockups,
     (SELECT COUNT(*) FROM attachments a WHERE a.card_id = c.id) AS attachment_count,
-    (SELECT state FROM agents g WHERE g.card_id = c.id ORDER BY g.id DESC LIMIT 1) AS agent_state,
-    cg.title AS group_title, cg.owner_session AS group_session
-  FROM cards c JOIN projects p ON p.id = c.project_id LEFT JOIN card_groups cg ON cg.key = c.group_key`;
+    (SELECT state FROM agents g WHERE g.card_id = c.id OR (c.group_key IS NOT NULL AND g.group_key = c.group_key) ORDER BY g.id DESC LIMIT 1) AS agent_state,
+    cg.title AS group_title, cg.owner_session AS group_session, b.state AS burst_state, b.settles_at AS burst_settles_at
+  FROM cards c JOIN projects p ON p.id = c.project_id LEFT JOIN card_groups cg ON cg.key = c.group_key LEFT JOIN bursts b ON b.id = c.burst_id`;
 
 /** Archived cards are left out unless archived: true (then only archived cards). */
 export function listCards(f: { project?: string; lane?: string; archived?: boolean } = {}): Card[] {
@@ -312,7 +361,7 @@ export function updateCard(
     needs_hari?: string | null; needs_hari_reason?: string | null;
   },
   actor: Actor,
-  opts: { fromImport?: boolean } = {},
+  opts: { fromImport?: boolean; burstRun?: number | null } = {},
 ) {
   const card = getCard(id);
   if (!card) throw new HttpError(404, `card ${id} not found`);
@@ -340,6 +389,7 @@ export function updateCard(
     if (patch.lane !== undefined) {
       const lane = resolveLane(p, patch.lane);
       if (lane !== card.lane) {
+        if (actor === "claude") checkBurstGate(card, p, lane, opts.burstRun ?? null);
         if (actor === "claude") checkGates(card, p, lane, patch.status);
         if (actor === "claude") checkHariGates(card, p, lane);
         if (actor === "claude" && isLane(p, lane, REVIEW)) checkEvidenceGate(card, p, patch.status);
@@ -485,7 +535,7 @@ function checkHariGates(card: Card, p: Project, to: string) {
 function movedStatus(card: Card, p: Project, to: string): string {
   const auto = !!(p.meta as any).auto_agent?.enabled;
   // A grouped card has no agent of its own: the group's owner session gets the move through `lanes wait --group`.
-  if (card.group_key) return `Moved to ${to} by Hari; group ${card.group_key} owner notified.`;
+  if (card.group_key) return `Moved to ${to} by Hari; group ${card.group_key} ${groupLanesOwned(card.group_key) ? "agent notified" : "owner notified"}.`;
   if (auto && isLane(p, to, "Ready")) return "Moved to Ready by Hari; agent starting.";
   const agent = db.query("SELECT 1 FROM agents WHERE card_id = ? AND session_uuid IS NOT NULL LIMIT 1").get(card.id);
   const resuming = auto && agent && !/^backlog$/i.test(to) && laneIdx(p, to) !== p.lanes.length - 1;
@@ -744,6 +794,199 @@ export function unarchiveCard(id: number, actor: Actor) {
   return getCard(id)!;
 }
 
+// ---------- bursts: feedback that arrives together settles, then one consolidation run sorts it ----------
+/** Minutes of quiet from a sender before their burst can close (LANES_SETTLE_MIN, default 10). */
+export const SETTLE_MIN = Number(process.env.LANES_SETTLE_MIN ?? 10);
+
+export type Burst = {
+  id: number; project_id: number; project_key: string; source: string; cards: number[]; first_at: string; last_at: string;
+  settles_at: string; state: "open" | "consolidating" | "done"; summary: string | null; created_at: string;
+  closed_at: string | null; done_at: string | null;
+};
+const rowToBurst = (r: any): Burst => ({ ...r, cards: JSON.parse(r.cards || "[]") });
+
+export function getBurst(id: number): Burst | null {
+  const r = db.query("SELECT b.*, p.key AS project_key FROM bursts b JOIN projects p ON p.id = b.project_id WHERE b.id = ?").get(id);
+  return r ? rowToBurst(r) : null;
+}
+export function listBursts(f: { project?: string; state?: string } = {}): Burst[] {
+  const where: string[] = [];
+  const args: any[] = [];
+  if (f.project) { const p = getProject(f.project); if (!p) return []; where.push("b.project_id = ?"); args.push(p.id); }
+  if (f.state) { where.push("b.state = ?"); args.push(f.state); }
+  return db.query(`SELECT b.*, p.key AS project_key FROM bursts b JOIN projects p ON p.id = b.project_id ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY b.id DESC LIMIT 100`)
+    .all(...args).map(rowToBurst);
+}
+export const anyOpenBurst = () => !!db.query("SELECT 1 FROM bursts WHERE state = 'open' LIMIT 1").get();
+
+/** When the sender sent it: the "- Sent: <ISO>" line TestFlight cards carry, else now. */
+export function submittedAt(spec: string, source: string | null | undefined, fallback = now()): string {
+  if (source === "testflight") {
+    const m = spec.match(/^- Sent:\s*(\S+)/m);
+    if (m && !Number.isNaN(Date.parse(m[1]))) return new Date(m[1]).toISOString();
+  }
+  return fallback;
+}
+
+/**
+ * Puts a new Backlog card in its sender's burst: the open burst from the same source and sender whose newest
+ * submission is at most SETTLE_MIN before this one (each card within SETTLE_MIN of the previous), else a new burst.
+ * The burst then settles SETTLE_MIN after its newest submission.
+ */
+export function assignBurst(cardId: number): Burst {
+  const c = getCard(cardId);
+  if (!c) throw new HttpError(404, `card ${cardId} not found`);
+  const source = `${c.source ?? "api"}:${c.source_from ?? ""}`;
+  const at = c.submitted_at ?? c.created_at;
+  const t = Date.parse(at);
+  const win = SETTLE_MIN * 60_000;
+  return db.transaction(() => {
+    const open = db.query("SELECT * FROM bursts WHERE project_id = ? AND source = ? AND state = 'open' ORDER BY id DESC").all(c.project_id, source) as any[];
+    const b = open.find((r) => t <= Date.parse(r.last_at) + win && t >= Date.parse(r.first_at) - win);
+    let id: number;
+    if (b) {
+      const cards = [...new Set([...JSON.parse(b.cards), cardId])];
+      const first = t < Date.parse(b.first_at) ? at : b.first_at;
+      const last = t > Date.parse(b.last_at) ? at : b.last_at;
+      db.query("UPDATE bursts SET cards = ?, first_at = ?, last_at = ?, settles_at = ? WHERE id = ?")
+        .run(JSON.stringify(cards), first, last, new Date(Date.parse(last) + win).toISOString(), b.id);
+      id = b.id;
+    } else {
+      id = (db.query("INSERT INTO bursts (project_id, source, cards, first_at, last_at, settles_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id")
+        .get(c.project_id, source, JSON.stringify([cardId]), at, at, new Date(t + win).toISOString()) as any).id;
+    }
+    db.query("UPDATE cards SET burst_id = ? WHERE id = ?").run(id, cardId);
+    return getBurst(id)!;
+  })();
+}
+
+/** A burst card whose triage is over: a status is set (not the queue placeholder) and no run is queued or running on it. */
+function triageOver(c: Card): boolean {
+  if (!c.status.trim() || /^Queued/i.test(c.status)) return false;
+  return !db.query("SELECT 1 FROM agents WHERE card_id = ? AND state IN ('queued','running') LIMIT 1").get(c.id);
+}
+
+/** Burst cards still waiting on the burst: in Backlog and not archived (Hari moving a card on takes it out). */
+export function burstBacklog(b: Burst): Card[] {
+  return b.cards.map((id) => getCard(id)).filter((c): c is Card => !!c && !c.archived_at && /^backlog$/i.test(c.lane) && c.burst_id === b.id);
+}
+
+/**
+ * Why an open burst can't close yet, or null when it can: its settle time hasn't passed, no TestFlight poll has
+ * completed since (TestFlight bursts in projects that poll), or a card's triage isn't over.
+ */
+export function burstBlocker(b: Burst, nowMs = Date.now()): string | null {
+  if (nowMs < Date.parse(b.settles_at)) return `settles at ${b.settles_at}`;
+  const p = getProject(b.project_id)!;
+  const tf = (p.meta as any).testflight;
+  if (b.source.startsWith("testflight:") && tf) {
+    const polled = tf.last_ok_poll_at as string | undefined;
+    if (!polled || Date.parse(polled) < Date.parse(b.settles_at)) return "waiting for a TestFlight poll after it settles";
+  }
+  const busy = burstBacklog(b).filter((c) => !triageOver(c));
+  if (busy.length) return `triage still running on #${busy.map((c) => c.id).join(", #")}`;
+  return null;
+}
+
+/**
+ * Closes every open burst that can close (burstBlocker). A burst with cards left in Backlog moves to
+ * "consolidating" (the caller starts its consolidation run); one with none left (Hari moved or archived them all)
+ * is done. Returns the bursts that need a consolidation run.
+ */
+export function closeDueBursts(nowMs = Date.now()): Burst[] {
+  const out: Burst[] = [];
+  for (const b of listBursts({ state: "open" })) {
+    if (burstBlocker(b, nowMs)) continue;
+    const left = burstBacklog(b);
+    const at = new Date(nowMs).toISOString();
+    if (!left.length) {
+      db.query("UPDATE bursts SET state = 'done', closed_at = ?, done_at = ?, summary = ? WHERE id = ?").run(at, at, "No cards left in Backlog.", b.id);
+      continue;
+    }
+    db.query("UPDATE bursts SET state = 'consolidating', closed_at = ? WHERE id = ?").run(at, b.id);
+    for (const c of left) addEvent(c.id, "burst_closed", "system", { burst: b.id, cards: b.cards });
+    out.push(getBurst(b.id)!);
+  }
+  return out;
+}
+
+/** The consolidation run (or Lanes, when the run ends) marks the burst done. */
+export function finishBurst(id: number, summary: string | null, actor: Actor) {
+  const b = getBurst(id);
+  if (!b) throw new HttpError(404, `burst ${id} not found`);
+  if (b.state === "done") return b;
+  db.query("UPDATE bursts SET state = 'done', done_at = ?, summary = COALESCE(?, summary), closed_at = COALESCE(closed_at, ?) WHERE id = ?")
+    .run(now(), summary, now(), id);
+  for (const c of b.cards) if (getCard(c)) addEvent(c, "burst_done", actor, { burst: id, summary });
+  return getBurst(id)!;
+}
+
+/**
+ * Agents can't move a Backlog card on while its burst is open or being consolidated: more feedback may still arrive,
+ * and the consolidation run decides duplicates, contradictions and groups first. Only the consolidation run of that
+ * burst (opts.burstRun, sent by the CLI as X-Lanes-Burst) moves its cards. Hari's moves are never blocked.
+ */
+function checkBurstGate(card: Card, p: Project, to: string, burstRun: number | null) {
+  if (!card.burst_id || !/^backlog$/i.test(card.lane) || laneIdx(p, to) <= laneIdx(p, card.lane)) return;
+  const b = getBurst(card.burst_id);
+  if (!b || b.state === "done") return;
+  if (b.state === "consolidating" && burstRun === b.id) return;
+  throw new HttpError(409, `burst open until ${b.settles_at}; consolidation pending. Card ${card.id} arrived in burst ${b.id} ` +
+    `(${b.cards.length} card${b.cards.length > 1 ? "s" : ""} from ${b.source}): leave it in ${card.lane} and stop. ` +
+    `Once the burst settles, a consolidation run merges duplicates, groups related cards and moves them on.`);
+}
+
+// ---------- merge: a duplicate folds into the card that's kept ----------
+/**
+ * Merges card `dupId` into `keepId`: copies its attachments and appends its spec ("Merged from #N: …") to the kept
+ * card, closes the duplicate in the last lane with "Closed: merged into #keep" (like a no-change close; recorded as
+ * system, so no gate applies), and records a `merged` event on both. Merging into a card in flight (Building or
+ * Review) is allowed and leaves a comment there for its owner; returns notify=true for the caller to resume it.
+ */
+export function mergeCard(dupId: number, keepId: number, actor: Actor) {
+  if (dupId === keepId) throw new HttpError(400, "a card can't be merged into itself");
+  const dup = getCard(dupId), keep = getCard(keepId);
+  if (!dup) throw new HttpError(404, `card ${dupId} not found`);
+  if (!keep) throw new HttpError(404, `card ${keepId} not found`);
+  if (dup.project_id !== keep.project_id) throw new HttpError(400, `cards ${dupId} and ${keepId} are in different projects`);
+  if (dup.archived_at || keep.archived_at) throw new HttpError(409, "an archived card can't be merged");
+  const p = getProject(keep.project_id)!;
+  const last = p.lanes[p.lanes.length - 1];
+  if (dup.lane === last) throw new HttpError(409, `card ${dupId} is already in ${last}`);
+  if (laneIdx(p, REVIEW) >= 0 && laneIdx(p, keep.lane) > laneIdx(p, REVIEW))
+    throw new HttpError(409, `card ${keepId} is already ${keep.lane}: merge into a card at or before ${REVIEW}, or leave #${dupId} as its own card`);
+  const inFlight = laneIdx(p, keep.lane) >= laneIdx(p, buildLaneOf(p) ?? REVIEW) && laneIdx(p, keep.lane) <= laneIdx(p, REVIEW);
+  const atts = listAttachments(dupId);
+  const dir = join(ATTACH_DIR, String(keepId));
+  mkdirSync(dir, { recursive: true });
+  db.transaction(() => {
+    const copied: string[] = [];
+    for (const a of atts) {
+      const r: any = db.query("INSERT INTO attachments (card_id, filename, mime, path, size, created_at) VALUES (?, ?, ?, '', ?, ?) RETURNING id")
+        .get(keepId, a.filename, a.mime, a.size, a.created_at);
+      const rel = join("attachments", String(keepId), `${r.id}-${a.filename}`);
+      try { copyFileSync(a.local_path, join(DATA_DIR, rel)); } catch { /* file missing on disk: keep the row so the gap is visible */ }
+      db.query("UPDATE attachments SET path = ? WHERE id = ?").run(rel, r.id);
+      copied.push(a.filename);
+    }
+    const spec = `${keep.spec.trimEnd()}\n\n---\n\n**Merged from #${dupId}: ${dup.title}**\n\n${dup.spec.trim() || "(no text)"}\n`;
+    db.query("UPDATE cards SET spec = ?, updated_at = ? WHERE id = ?").run(spec, now(), keepId);
+    if (dup.group_key) {
+      db.query("UPDATE cards SET group_key = NULL WHERE id = ?").run(dupId);
+      addEvent(dupId, "ungrouped", "system", { group: dup.group_key, title: dup.title });
+    }
+    db.query("UPDATE cards SET lane = ?, status = ?, position = (SELECT COALESCE(MAX(position), 0) + 1 FROM cards), updated_at = ? WHERE id = ?")
+      .run(last, `Closed: merged into #${keepId}.`, now(), dupId);
+    addEvent(dupId, "lane_moved", "system", { from: dup.lane, to: last, title: dup.title, via: "merge" });
+    addEvent(dupId, "merged", actor, { into: keepId, title: dup.title, keep_title: keep.title });
+    addEvent(keepId, "merged", actor, { from: dupId, title: dup.title, attachments: copied });
+    if (inFlight) addEvent(keepId, "commented", "system", {
+      text: `Card #${dupId} ("${dup.title}") was merged into this card as a duplicate while it's in ${keep.lane}. Its report is appended to the spec${copied.length ? ` and its files are attached (${copied.join(", ")})` : ""}: check the fix covers it.`,
+    });
+  })();
+  return { dup: getCard(dupId)!, keep: getCard(keepId)!, notify: inFlight };
+}
+
 // ---------- waiting on Hari ----------
 /** Why a card is waiting on Hari (empty = it isn't). */
 export function waitingReasons(c: Card & { agent_state?: string | null }, p: Project): string[] {
@@ -756,7 +999,11 @@ export function waitingReasons(c: Card & { agent_state?: string | null }, p: Pro
   // needs_hari 'no': the agent moves it to Ready and approves it itself, so neither waits on him.
   const auto = c.needs_hari === "no";
   if (isLane(p, c.lane, REVIEW) && !c.approved_at && !agentBusy && !auto) reasons.push("review: Approve or Rework");
-  if (isLane(p, c.lane, "Backlog") && !agentBusy && !auto && triaged(c)) reasons.push("triaged: move to Ready to build");
+  // A card in a burst that hasn't been consolidated yet isn't his move yet. After consolidation, a "no" card still in
+  // Backlog didn't get moved on (the run failed or skipped it), so it's his again.
+  const settling = c.burst_state === "open" || c.burst_state === "consolidating";
+  const movesOnItsOwn = auto && c.burst_state !== "done";
+  if (isLane(p, c.lane, "Backlog") && !agentBusy && !settling && !movesOnItsOwn && triaged(c)) reasons.push("triaged: move to Ready to build");
   return reasons;
 }
 
@@ -841,7 +1088,7 @@ export const NEEDS_HARI_RULES = `**Needs Hari?** Decide it for every card at tri
 - not a risk area: persisted data, SwiftData models or migrations, backup or sync, purchases/subscriptions, AI prompts or the Cloudflare worker, watch connectivity, anything that deletes user data;
 - the evidence will settle it alone: a screenshot showing the reported symptom fixed, tests green, nothing material untested.
 
-**No:** move it Backlog → Ready yourself (\`lanes card update <id> --lane Ready\`, no --start-agent: you're already running) and build it in the same run. In Review, re-check: if the change grew or the evidence is shaky, set \`--needs-hari yes --needs-hari-reason "<why>"\` and wait for Hari's Approve. Otherwise approve it yourself with \`lanes card approve <id>\` (Lanes checks needs_hari, this build's screenshot or a "No screenshot:" status, and no open question or mockup) and carry on exactly as after his Approve: land it and ship it. **Yes:** as always, stop in Backlog until he (or the orchestrator) moves it to Ready, and wait for his Approve in Review. Once Hari sets yes ("Hold for me" on the card, or a Rework), you can't set it back to no.`;
+**No:** if the card arrived in a **burst** (new feedback from one sender within ${SETTLE_MIN} min of the previous card), stop in Backlog after triage anyway: Lanes refuses agent moves out of Backlog until the burst settles (${SETTLE_MIN} min of quiet, a TestFlight poll since, every card triaged). Then one consolidation run merges duplicates, flags contradictions, groups cards on the same screen, and moves the "no" cards to Ready and starts them. A card in no burst (or whose burst is done) you move Backlog → Ready yourself (\`lanes card update <id> --lane Ready\`, no --start-agent: you're already running) and build in the same run. In Review, re-check: if the change grew or the evidence is shaky, set \`--needs-hari yes --needs-hari-reason "<why>"\` and wait for Hari's Approve. Otherwise approve it yourself with \`lanes card approve <id>\` (Lanes checks needs_hari, this build's screenshot or a "No screenshot:" status, and no open question or mockup) and carry on exactly as after his Approve: land it and ship it. **Yes:** as always, stop in Backlog until he (or the orchestrator) moves it to Ready, and wait for his Approve in Review. Once Hari sets yes ("Hold for me" on the card, or a Rework), you can't set it back to no.`;
 
 export const DEFAULT_PLAYBOOK = `| Lane | What the card's session does | Who moves it on |
 |---|---|---|
@@ -865,6 +1112,19 @@ ${NEEDS_HARI_RULES}`;
  * Each card keeps its own questions, evidence, Review and Approve / Rework. Gates are unchanged.
  */
 export type Group = { id: number; key: string; project_id: number; project_key: string; title: string; owner_session: string | null; created_at: string; updated_at: string; cards: { id: number; title: string; lane: string; status: string }[] };
+
+/**
+ * A group Lanes runs itself (`lanes group start`): no owner session yet, or the owner is one of the group's own
+ * Lanes runs. A group owned by a desktop session (local_…) or other orchestrator keeps today's behaviour: its owner
+ * hears events through `lanes wait --group` and Lanes never starts or resumes anything for it.
+ */
+export function groupLanesOwned(key: string): boolean {
+  const g: any = db.query("SELECT owner_session FROM card_groups WHERE key = ?").get(key);
+  if (!g) return false;
+  const ids = String(g.owner_session ?? "").split(/[\s,]+/).filter(Boolean);
+  if (!ids.length) return true;
+  return ids.every((id) => !!db.query("SELECT 1 FROM agents WHERE group_key = ? AND session_uuid = ? LIMIT 1").get(key, id));
+}
 
 export function getGroup(key: string): Group | null {
   const g: any = db.query("SELECT g.*, p.key AS project_key FROM card_groups g JOIN projects p ON p.id = g.project_id WHERE g.key = ?").get(key);
@@ -1100,8 +1360,11 @@ export async function addBacklog(input: { text: string; project?: string; source
     title, lane, text, source, from: input.from ?? null,
     attachments: atts.map((a) => ({ id: a.id, filename: a.filename, mime: a.mime, url: a.url, local_path: a.local_path })),
   });
-  // With auto-agents on, Lanes runs the card's agent itself (triage in Backlog, the build once it's in Ready).
+  db.query("UPDATE cards SET submitted_at = ? WHERE id = ?").run(submittedAt(text, source, card.created_at), card.id);
+  // With auto-agents on, Lanes runs the card's agent itself (triage in Backlog, the build once it's in Ready), and
+  // a Backlog card joins its sender's burst: nothing moves on until the burst settles and is consolidated.
   if (!(p.meta as any).auto_agent?.enabled) maybeRequestSession(card.id, "human", "created");
+  else if (lane === backlogLane) assignBurst(card.id);
   return getCardFull(card.id)!;
 }
 

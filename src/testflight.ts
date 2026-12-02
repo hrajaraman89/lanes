@@ -9,12 +9,17 @@ export type TestflightSettings = {
   app_id?: string;
   since?: string;          // ISO date; only submissions created after this are imported
   last_poll_at?: string;
+  last_ok_poll_at?: string; // last poll that completed without error: a burst closes only after one
+
   last_error?: string | null;
   imported?: number;
 };
 
 const BACKFILL_DAYS = Number(process.env.LANES_TESTFLIGHT_BACKFILL_DAYS ?? 7);
 const INTERVAL_MIN = Number(process.env.LANES_TESTFLIGHT_INTERVAL_MIN ?? 10);
+/** While a burst of feedback is open, poll this often so it can close promptly (it needs a poll after it settles). */
+const BURST_INTERVAL_MIN = Number(process.env.LANES_TESTFLIGHT_BURST_INTERVAL_MIN ?? 2);
+export const pollIntervalMin = () => (store.anyOpenBurst() ? Math.min(BURST_INTERVAL_MIN, INTERVAL_MIN) : INTERVAL_MIN);
 
 const settingsOf = (p: store.Project) => (p.meta as any).testflight as TestflightSettings | undefined;
 function saveSettings(p: store.Project, t: TestflightSettings) {
@@ -46,6 +51,8 @@ export function status() {
   return {
     credentials: cfg ? { key_id: cfg.keyId, key_path: cfg.keyPath } : null,
     interval_min: INTERVAL_MIN,
+    burst_interval_min: BURST_INTERVAL_MIN,
+    current_interval_min: pollIntervalMin(),
     projects: store.listProjects().filter(settingsOf).map((p) => ({ project: p.key, ...settingsOf(p)! })),
   };
 }
@@ -202,6 +209,7 @@ export async function pollProject(p: store.Project, cfg: AscConfig) {
 
   t.since = newest;
   t.last_poll_at = new Date().toISOString();
+  t.last_ok_poll_at = t.last_poll_at;
   t.last_error = null;
   t.imported = (t.imported ?? 0) + created;
   saveSettings(p, t);
@@ -240,6 +248,11 @@ export function startPoller() {
       }
     } finally { running = false; }
   };
-  setTimeout(tick, 5_000);
-  setInterval(tick, INTERVAL_MIN * 60_000);
+  // Every LANES_TESTFLIGHT_BURST_INTERVAL_MIN (2) while a burst is open, else INTERVAL_MIN; checked every 30 s, so a
+  // burst that opens mid-wait speeds polling up right away.
+  let last = 0;
+  setTimeout(() => { last = Date.now(); void tick(); }, 5_000);
+  setInterval(() => {
+    if (last && Date.now() - last >= pollIntervalMin() * 60_000) { last = Date.now(); void tick(); }
+  }, 30_000);
 }

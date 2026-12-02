@@ -33,6 +33,9 @@ const HELP = `lanes: read and write the Lanes board (server at ${BASE})
       Auto-approve a card in Review that doesn't need Hari: needs_hari no, a screenshot attached during this build
       (or it entered Review with "No screenshot: …"), no open question or mockup. Moves it to Approved like his
       Approve ("Auto-approved (doesn't need Hari): <reason>; landing on main."). Anything else: 403, wait for him.
+  lanes card merge <dup> --into <keep>
+      Fold a duplicate into the card that's kept: its attachments and spec ("Merged from #N: …") are copied over,
+      it closes in Shipped with "Closed: merged into #<keep>.", and an in-flight kept card's agent is told.
   lanes card get <id> [--json]
   lanes card claim <id> [session-id]   Take ownership (defaults to this Claude session's ids)
   lanes card brief <id>                Starting prompt for the card's own session
@@ -54,6 +57,15 @@ const HELP = `lanes: read and write the Lanes board (server at ${BASE})
       card's own agent (no triage, no Ready-move build, no answer/comment/Approve/Rework resume); the owner
       gets every human event on them with \`lanes wait --group <key>\`. Each card keeps its own questions,
       evidence, Review and Approve. Joining a group stops the card's queued or running triage.
+  lanes group start <key>
+      Run ONE headless Lanes agent for the whole group (no --session, or a session that's the group's own Lanes run):
+      one branch, one build lane, per-card evidence and Review. Events on its cards then resume that agent.
+      A group owned by a local_… session keeps the behaviour above and can't be started.
+
+  lanes burst list [--project P] [--state open|consolidating|done]   lanes burst get <id>
+  lanes burst done <id> [--summary "…"]
+      New Backlog cards from one sender within LANES_SETTLE_MIN (10) min of each other form a burst. Agents can't
+      move them out of Backlog (409) until it settles and its consolidation run (merges, groups, fan-out) is done.
 
   lanes backlog add "text" [--image f.png ...] [--project P] [--from WHO] [--lane Ready]
       Quick capture into Backlog (or another lane). Wakes \`lanes wait\` (kind backlog_added).
@@ -125,6 +137,8 @@ function die(msg: string, code = 1): never {
 // ---------- http ----------
 async function call(method: string, path: string, data?: unknown, signal?: AbortSignal): Promise<any> {
   const headers: Record<string, string> = { "x-lanes-actor": "claude" };
+  // A consolidation run (LANES_BURST set by Lanes) may move its burst's cards out of Backlog.
+  if (process.env.LANES_BURST) headers["x-lanes-burst"] = process.env.LANES_BURST;
   if (TOKEN) headers.authorization = `Bearer ${TOKEN}`;
   const isForm = data instanceof FormData;
   if (data !== undefined && !isForm) headers["content-type"] = "application/json";
@@ -316,6 +330,12 @@ switch (cmd) {
       const c = await req("PATCH", `/api/cards/${id}`, patch);
       asJson ? console.log(JSON.stringify(c, null, 2)) : printCard(c);
       if (!asJson && c.agent_start) console.log(c.agent_start.started ? "     agent: build run queued" : `     agent: not started (${c.agent_start.why})`);
+    } else if (sub === "merge") {
+      const id = pos[0] ?? die("usage: lanes card merge <dup> --into <keep>");
+      const into = str(flags.into) ?? die("--into <keep> is required");
+      const r = await req("POST", `/api/cards/${id}/merge`, { into: Number(into.replace(/^#/, "")) });
+      if (asJson) console.log(JSON.stringify(r, null, 2));
+      else { console.log(`merged #${r.dup.id} into #${r.keep.id}${r.notify ? ` (in ${r.keep.lane}; its agent is told)` : ""}`); printCard(r.keep); }
     } else if (sub === "approve") {
       const id = pos[0] ?? die("usage: lanes card approve <id>");
       const c = await req("POST", `/api/cards/${id}/approve`, {});
@@ -354,7 +374,7 @@ switch (cmd) {
       const id = pos[0] ?? die("usage: lanes card delete <id>");
       await req("DELETE", `/api/cards/${id}`);
       console.log(`deleted #${id}`);
-    } else die("usage: lanes card create|update|approve|get|claim|brief|request-session|delete");
+    } else die("usage: lanes card create|update|approve|merge|get|claim|brief|request-session|delete");
     break;
   }
 
@@ -386,11 +406,35 @@ switch (cmd) {
       if (asJson) console.log(JSON.stringify(gs, null, 2));
       else if (!gs.length) console.log("(no groups)");
       else gs.forEach(printGroup);
+    } else if (sub === "start") {
+      if (!key) die("usage: lanes group start <key>");
+      const r = await req("POST", `/api/groups/${enc(key)}/start`, {});
+      if (asJson) console.log(JSON.stringify(r, null, 2));
+      else { printGroup(r.group); console.log(`     agent: ${r.agent.state} (${r.agent.reason})`); }
     } else if (sub === "delete") {
       if (!key) die("usage: lanes group delete <key>");
       const r = await req("DELETE", `/api/groups/${enc(key)}`);
       console.log(`deleted group ${r.deleted}; ungrouped ${r.ungrouped.map((i: number) => `#${i}`).join(" ") || "no cards"}`);
-    } else die("usage: lanes group create|add|remove|set-session|list|get|delete");
+    } else die("usage: lanes group create|add|remove|set-session|start|list|get|delete");
+    break;
+  }
+
+  case "burst": {
+    const { pos, flags } = parse(rest);
+    const show = (b: any) => console.log(`burst ${b.id}  ${b.project_key}  ${b.state}  ${b.source}  settles ${b.settles_at}  cards ${b.cards.map((c: number) => "#" + c).join(" ")}${b.blocker ? `\n     waiting: ${b.blocker}` : ""}${b.summary ? `\n     ${b.summary}` : ""}`);
+    if (sub === "list" || !sub) {
+      const qs = new URLSearchParams();
+      if (str(flags.project)) qs.set("project", str(flags.project)!);
+      if (str(flags.state)) qs.set("state", str(flags.state)!);
+      const bs = await req("GET", `/api/bursts?${qs}`);
+      asJson ? console.log(JSON.stringify(bs, null, 2)) : bs.length ? bs.forEach(show) : console.log("(no bursts)");
+    } else if (sub === "get") {
+      const b = await req("GET", `/api/bursts/${pos[0] ?? die("usage: lanes burst get <id>")}`);
+      asJson ? console.log(JSON.stringify(b, null, 2)) : show(b);
+    } else if (sub === "done") {
+      const b = await req("POST", `/api/bursts/${pos[0] ?? die('usage: lanes burst done <id> [--summary "…"]')}/done`, { summary: str(flags.summary) });
+      asJson ? console.log(JSON.stringify(b, null, 2)) : show(b);
+    } else die("usage: lanes burst list|get|done");
     break;
   }
 

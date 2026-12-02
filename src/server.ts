@@ -115,7 +115,9 @@ async function api(req: Request, url: URL): Promise<Response> {
     if (m === "GET") {
       const c = store.getCardFull(id);
       if (!c) throw new store.HttpError(404, `card ${id} not found`);
-      const withAgent = { ...c, agent: agents.latestForCard(id), agent_problem: agents.runnerStatus().problem };
+      // A card in a group Lanes runs shows the group agent's run.
+      const agent = (c.group_key && agents.latestForGroup(c.group_key)) || agents.latestForCard(id);
+      const withAgent = { ...c, agent, agent_problem: agents.runnerStatus().problem };
       if (!url.searchParams.has("html")) return json(withAgent);
       // Rich text for what Claude writes: the spec, the agent's final summary, its comments and status lines.
       const md = (t: any) => (typeof t === "string" && t ? renderMarkdown(t) : "");
@@ -134,7 +136,9 @@ async function api(req: Request, url: URL): Promise<Response> {
       const b = await body(req);
       const before = store.getCard(id);
       const { start_agent, ...patch } = b ?? {};
-      const card = store.updateCard(id, patch, actor);
+      // A consolidation run's CLI sends X-Lanes-Burst: it may move that burst's cards out of Backlog.
+      const burstRun = Number(req.headers.get("x-lanes-burst")) || null;
+      const card = store.updateCard(id, patch, actor, { burstRun });
       // An orchestrator's deliberate move to Ready (--start-agent) starts the build agent like Hari's move would.
       if (start_agent && actor !== "human" && before && card.lane !== before.lane)
         return json({ ...card, agent_start: agents.onOrchestratorReady(id, before.lane) });
@@ -168,6 +172,14 @@ async function api(req: Request, url: URL): Promise<Response> {
     if (r[2] === "approve") return json(store.approveCard(id, actor));
     if (actor !== "human") throw new store.HttpError(403, `Only Hari can rework a card. Leave it in Review and stop.`);
     return json(store.reworkCard(id, String((await body(req)).comment ?? ""), actor));
+  }
+  // Merge a duplicate into the card that's kept (the consolidation run, or anyone).
+  if ((r = p.match(/^\/api\/cards\/(\d+)\/merge$/)) && m === "POST") {
+    const into = Number((await body(req)).into);
+    if (!into) throw new store.HttpError(400, "into (the card to keep) is required");
+    const out = store.mergeCard(Number(r[1]), into, actor);
+    agents.onMerged(out.dup.id, out.keep.id, out.notify);
+    return json(out);
   }
   // Archive / unarchive: Hari's action only. Archiving stops the card's agent runs and frees its lane claim.
   if ((r = p.match(/^\/api\/cards\/(\d+)\/(archive|unarchive)$/)) && m === "POST") {
@@ -272,6 +284,19 @@ async function api(req: Request, url: URL): Promise<Response> {
     if (m === "GET") { const g = store.getGroup(key); if (!g) throw new store.HttpError(404, `group ${key} not found`); return json(g); }
     if (m === "PATCH") { const b = await body(req); return json(store.updateGroup(key, { session: b.session, title: b.title }, actor)); }
     if (m === "DELETE") return json(store.deleteGroup(key, actor));
+  }
+  if ((r = p.match(/^\/api\/groups\/([^/]+)\/start$/)) && m === "POST") return json(agents.startGroup(decodeURIComponent(r[1]), actor), 201);
+  // Bursts: Backlog cards one sender sent close together; they settle, then one consolidation run sorts them.
+  if (p === "/api/bursts" && m === "GET")
+    return json(store.listBursts({ project: url.searchParams.get("project") ?? undefined, state: url.searchParams.get("state") ?? undefined }));
+  if ((r = p.match(/^\/api\/bursts\/(\d+)$/)) && m === "GET") {
+    const b = store.getBurst(Number(r[1]));
+    if (!b) throw new store.HttpError(404, "burst not found");
+    return json({ ...b, blocker: b.state === "open" ? store.burstBlocker(b) : null });
+  }
+  if ((r = p.match(/^\/api\/bursts\/(\d+)\/done$/)) && m === "POST") {
+    const b = await req.json().catch(() => ({}));
+    return json(store.finishBurst(Number(r[1]), b.summary ? String(b.summary) : null, actor));
   }
   if ((r = p.match(/^\/api\/groups\/([^/]+)\/cards$/)) && m === "POST") {
     const key = decodeURIComponent(r[1]);

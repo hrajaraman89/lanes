@@ -203,6 +203,12 @@ function stateChip(c) {
   if (c.open_mockups) return ["Mockup to approve", "you"];
   if (qs > 0) return [`Question · ${qs}`, "you"];
   if (/^Blocked:/i.test(s)) return ["Blocked", "warn"];
+  // A burst of feedback settles before anything builds; then one consolidation run sorts it.
+  if (lane === "backlog" && c.burst_state === "open") {
+    const t = new Date(c.burst_settles_at);
+    return [`Settling · until ${t.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`, "muted"];
+  }
+  if (lane === "backlog" && c.burst_state === "consolidating") return ["Consolidating", "agent"];
   if (lane === "review" && !c.approved_at && !busy) return c.needs_hari === "no" ? ["Auto-approving", "agent"] : ["Waiting on you", "you"];
   if (lane === "approved" || lane === "shipping") return /^On main \(/i.test(s) ? ["On main · next TestFlight", "ok"] : /^Ready to land/i.test(s) ? ["Ready to land", "agent"] : ["Approved · landing", "agent"];
   if (lane === "in build") return ["Uploading to TestFlight", "agent"];
@@ -494,6 +500,9 @@ const KIND_TEXT = {
   approved: (p) => p.auto ? `<b>auto-approved</b> it (doesn't need Hari${p.reason ? `: ${esc(p.reason)}` : ""})` : `<b>approved</b> the evidence`,
   archived: (p) => `<b>archived</b> the card${p.reason ? `: ${esc(p.reason)}` : ""}`,
   unarchived: (p) => `<b>unarchived</b> it to ${esc(p.to)}`,
+  merged: (p) => p.into ? `merged into <a href="#/${encodeURIComponent(state.project?.key || "")}/${p.into}">#${p.into}</a> as a duplicate` : `merged in #${p.from} (“${esc(p.title)}”)${p.attachments?.length ? ` with ${p.attachments.length} file${p.attachments.length > 1 ? "s" : ""}` : ""}`,
+  burst_closed: (p) => `burst ${esc(p.burst)} settled; consolidating ${(p.cards || []).map((c) => "#" + c).join(" ")}`,
+  burst_done: (p) => `burst ${esc(p.burst)} consolidated${p.summary ? `: <span class="txt">${esc(p.summary)}</span>` : ""}`,
   feedback_resolved: (p) => `resolved this TestFlight feedback in build <b>${esc(p.build)}</b>`,
   in_build: (p) => `put it in TestFlight build <b>${esc(p.build)}</b> (uploading)`,
   shipped: (p) => `included it in TestFlight build <b>${esc(p.build)}</b>`,

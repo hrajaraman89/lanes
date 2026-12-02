@@ -6,7 +6,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import * as store from "./db";
-import { agentBrief, resumePrompt } from "./brief";
+import { agentBrief, consolidationBrief, groupBrief, groupResumePrompt, resumePrompt } from "./brief";
 
 const MAX_RUNNING = Number(process.env.LANES_AGENT_MAX ?? 4);
 const MAX_HOURS = Number(process.env.LANES_AGENT_MAX_HOURS ?? 8);
@@ -18,33 +18,14 @@ const CLAIM_DIR = process.env.LANES_CLAIM_DIR || join(process.env.HOME ?? "", ".
 const LANE_CHECK_MS = Number(process.env.LANES_LANE_CHECK_SEC ?? 30) * 1000;
 mkdirSync(LOG_DIR, { recursive: true });
 
-store.db.exec(`
-CREATE TABLE IF NOT EXISTS agents (
-  id INTEGER PRIMARY KEY,
-  card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
-  state TEXT NOT NULL DEFAULT 'queued',   -- queued | running | done | failed | stopped | timed_out
-  session_uuid TEXT,
-  pid INTEGER,
-  log_path TEXT,
-  reason TEXT,                             -- why it started: added | manual
-  summary TEXT,                            -- final message from the run
-  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-  started_at TEXT,
-  ended_at TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_agents_card ON agents(card_id);
-CREATE INDEX IF NOT EXISTS idx_agents_state ON agents(state);
-`);
-
-for (const [col, def] of [["resume_uuid", "TEXT"], ["prompt", "TEXT"]]) {
-  const cols = store.db.query("PRAGMA table_info(agents)").all() as { name: string }[];
-  if (!cols.some((c) => c.name === col)) store.db.exec(`ALTER TABLE agents ADD COLUMN ${col} ${def}`);
-}
+// The agents table (and its migration to group / consolidation runs) lives in db.ts.
 
 export type Agent = {
   id: number; card_id: number; state: string; session_uuid: string | null; pid: number | null; log_path: string | null;
   reason: string | null; summary: string | null; created_at: string; started_at: string | null; ended_at: string | null;
   resume_uuid: string | null; prompt: string | null;
+  group_key: string | null;  // a group run: one agent owns every card in the group (card_id NULL)
+  burst_id: number | null;   // a consolidation run for a settled burst (card_id NULL)
 };
 
 export const autoEnabled = (p: store.Project) => !!(p.meta as any).auto_agent?.enabled;
@@ -62,7 +43,11 @@ export const latestForCard = (cardId: number) =>
 
 export function listAgents(all = false): (Agent & { title: string; project: string })[] {
   return store.db
-    .query(`SELECT a.*, c.title, p.key AS project FROM agents a JOIN cards c ON c.id = a.card_id JOIN projects p ON p.id = c.project_id
+    .query(`SELECT a.*, COALESCE(c.title, CASE WHEN a.group_key IS NOT NULL THEN 'group ' || a.group_key ELSE 'consolidate burst ' || a.burst_id END) AS title,
+              COALESCE(p.key, gp.key, bp.key) AS project FROM agents a
+            LEFT JOIN cards c ON c.id = a.card_id LEFT JOIN projects p ON p.id = c.project_id
+            LEFT JOIN card_groups g ON g.key = a.group_key LEFT JOIN projects gp ON gp.id = g.project_id
+            LEFT JOIN bursts b ON b.id = a.burst_id LEFT JOIN projects bp ON bp.id = b.project_id
             ${all ? "" : "WHERE a.state IN ('queued','running') OR a.ended_at > datetime('now','-1 day')"} ORDER BY a.id DESC LIMIT 100`)
     .all() as any;
 }
@@ -136,8 +121,12 @@ function route(e: { card_id: number | null; kind: string; actor: string; payload
   if (!e.card_id) return;
   const c = store.getCard(e.card_id);
   if (!c || c.archived_at) return;
-  // A grouped card has no agent of its own: the group's owner session gets this event through `lanes wait --group`.
-  if (c.group_key) { clearTimeout(answerTimers.get(c.id)); answerTimers.delete(c.id); return; }
+  // A grouped card has no agent of its own. A group Lanes runs (`lanes group start`) gets the event as a resume of
+  // its group agent; any other group's owner session gets it through `lanes wait --group`.
+  if (c.group_key) {
+    if (!store.groupLanesOwned(c.group_key)) { clearTimeout(answerTimers.get(c.id)); answerTimers.delete(c.id); return; }
+    return routeGroup(e, c);
+  }
   // Answers resume the agent once nothing is left open, or 2 minutes after the last answer (a question can stop
   // mattering, e.g. "if A: …" when he rejected A). Several answers in a row make one run.
   if (e.kind.startsWith("answered")) { clearTimeout(answerTimers.get(c.id)); answerTimers.delete(c.id); }
@@ -156,15 +145,41 @@ function route(e: { card_id: number | null; kind: string; actor: string; payload
     if (e.kind === "lane_moved" && /^ready$/i.test(e.payload.to)) enqueue(c.id, "ready");
     return;
   }
+  queueResume(c.id, last.session_uuid, reasonOf(e), describe(e));
+}
+
+/** What an event on a card means for the agent that owns it (card or group agent). */
+function describe(e: { kind: string; actor: string; payload: any }) {
   const mockup = e.kind === "answered" && e.payload?.kind === "mockup";
   const who = e.actor === "human" ? "he" : "the orchestrator";
-  const what = e.kind === "lane_moved" ? (/^ready$/i.test(e.payload.to) ? `${who} moved it from ${e.payload.from} to Ready: build it.` : `${who} moved it from ${e.payload.from} to ${e.payload.to}.`)
+  return e.kind === "lane_moved" ? (/^ready$/i.test(e.payload.to) ? `${who} moved it from ${e.payload.from} to Ready: build it.` : `${who} moved it from ${e.payload.from} to ${e.payload.to}.`)
     : e.kind === "approved" ? "he tapped Approve on your evidence: land it and ship it."
     : e.kind === "rework" ? `he tapped Rework on your evidence and it's back in ${e.payload.to}. His comment: "${e.payload.text}"`
+    : e.kind === "merged" ? `card #${e.payload.from} ("${e.payload.title}") was merged into it as a duplicate: its report is now at the end of the spec${e.payload.attachments?.length ? ` and its files are attached` : ""}. Check your fix covers it.`
     : mockup ? (/^approve/i.test(e.payload.answer) ? "he approved your mockup: build it." : `he asked for mockup changes: "${e.payload.answer}"`)
     : e.kind.startsWith("answered") ? "he answered your questions (see below; any still open he skipped, so use your judgement or the default)."
     : `he commented: "${e.payload.text}"`;
-  queueResume(c.id, last.session_uuid, e.kind === "lane_moved" ? `moved to ${e.payload.to}` : e.kind.startsWith("answered") ? "answers" : e.kind === "commented" ? "comment" : e.kind, what);
+}
+const reasonOf = (e: { kind: string; payload: any }) =>
+  e.kind === "lane_moved" ? `moved to ${e.payload.to}` : e.kind.startsWith("answered") ? "answers" : e.kind === "commented" ? "comment" : e.kind;
+
+/** An event on a card in a group Lanes runs: resume the group's agent (or start it on a move to Ready). */
+function routeGroup(e: { card_id: number | null; kind: string; actor: string; payload: any }, c: store.Card) {
+  const key = c.group_key!;
+  if (e.kind.startsWith("answered")) { clearTimeout(answerTimers.get(c.id)); answerTimers.delete(c.id); }
+  if (e.kind === "answered" && c.open_questions > 0) {
+    answerTimers.set(c.id, setTimeout(() => { answerTimers.delete(c.id); onHumanAction({ ...e, kind: "answered_idle" }); }, ANSWER_IDLE_MS));
+    return;
+  }
+  const p = store.getProject(c.project_id)!;
+  if (!autoEnabled(p)) return;
+  if (e.kind === "lane_moved" && (/^backlog$/i.test(e.payload.to) || e.payload.to === p.lanes[p.lanes.length - 1])) return;
+  const last = lastGroupSession(key);
+  if (!last) {
+    if (e.kind === "lane_moved" && /^ready$/i.test(e.payload.to)) enqueueGroup(key, "ready", e.actor as store.Actor);
+    return;
+  }
+  queueGroupResume(key, last, `#${c.id} ${reasonOf(e)}`, `card #${c.id} ("${c.title}"): ${describe(e)}`);
 }
 
 /** Queue a resume of the card's session, replacing one still waiting in the queue (one run carries the latest state). */
@@ -178,7 +193,13 @@ function queueResume(cardId: number, uuid: string, reason: string, what: string)
 /** Lanes applied the default to questions left open too long: resume the card's agent once none are left open. */
 export function onDefaultsApplied(cardId: number) {
   const c = store.getCard(cardId);
-  if (!c || c.archived_at || c.group_key || c.open_questions > 0) return;
+  if (!c || c.archived_at || c.open_questions > 0) return;
+  if (c.group_key) {
+    const uuid = store.groupLanesOwned(c.group_key) && autoEnabled(store.getProject(c.project_id)!) ? lastGroupSession(c.group_key) : null;
+    if (uuid) queueGroupResume(c.group_key, uuid, `#${c.id} defaults applied`,
+      `card #${c.id}: Hari didn't answer within ${store.QUESTION_DEFAULT_HOURS} h, so Lanes applied your stated defaults. Carry on with them.`);
+    return;
+  }
   const p = store.getProject(c.project_id)!;
   if (!autoEnabled(p)) return;
   const last = store.db.query("SELECT * FROM agents WHERE card_id = ? AND session_uuid IS NOT NULL ORDER BY id DESC LIMIT 1").get(c.id) as Agent | null;
@@ -193,6 +214,92 @@ export function onCardAdded(cardId: number) {
   if (!c || c.group_key) return;
   const p = store.getProject(c.project_id)!;
   if (autoEnabled(p)) enqueue(cardId, "added");
+}
+
+// ---------- group runs: one agent owns every card in a group ----------
+const liveGroupRun = (key: string) => store.db.query("SELECT * FROM agents WHERE group_key = ? AND state IN ('queued','running') ORDER BY id DESC LIMIT 1").get(key) as Agent | null;
+function lastGroupSession(key: string): string | null {
+  const r = store.db.query("SELECT session_uuid FROM agents WHERE group_key = ? AND session_uuid IS NOT NULL ORDER BY id DESC LIMIT 1").get(key) as { session_uuid: string } | null;
+  return r?.session_uuid ?? null;
+}
+export const latestForGroup = (key: string) =>
+  (store.db.query("SELECT * FROM agents WHERE group_key = ? ORDER BY id DESC LIMIT 1").get(key) as Agent) ?? null;
+
+function mustLanesGroup(key: string) {
+  const g = store.getGroup(key);
+  if (!g) throw new store.HttpError(404, `group ${key} not found (lanes group list)`);
+  if (!store.groupLanesOwned(key))
+    throw new store.HttpError(409, `group ${key} is owned by session ${g.owner_session}, not a Lanes agent: that session builds it (it hears events with lanes wait --group ${key}). ` +
+      `To hand it to a Lanes group agent: lanes group set-session ${key} "" then lanes group start ${key}.`);
+  if (!g.cards.length) throw new store.HttpError(409, `group ${key} has no cards`);
+  const p = store.getProject(g.project_id)!;
+  if (!p.repo_path) throw new store.HttpError(400, `project ${p.key} has no repo path`);
+  return { g, p };
+}
+
+/** Queue the group's agent: resumes its session if it has one, else a fresh run with the group brief. No-op if one is live. */
+export function enqueueGroup(key: string, reason: string, actor: store.Actor = "system") {
+  const { g } = mustLanesGroup(key);
+  const live = liveGroupRun(key);
+  if (live) return live;
+  const uuid = lastGroupSession(key);
+  if (uuid) queueGroupResume(key, uuid, reason, "the group was started again (Run again). Act on the cards' latest state, answers and comments below.");
+  else {
+    store.db.query("INSERT INTO agents (card_id, group_key, reason) VALUES (NULL, ?, ?)").run(key, reason);
+    for (const c of g.cards) store.addCardEvent(c.id, "agent_queued", actor === "human" ? "human" : "system", { reason, group: key });
+    queueMicrotask(tick);
+  }
+  return latestForGroup(key)!;
+}
+
+/** `lanes group start <key>`: one headless agent builds the whole group (one branch, one build lane, per-card Review). */
+export function startGroup(key: string, actor: store.Actor) {
+  const { p } = mustLanesGroup(key);
+  if (!autoEnabled(p)) throw new store.HttpError(409, `auto-agents are off for project ${p.key} (lanes project auto ${p.key} --on)`);
+  for (const c of store.getGroup(key)!.cards) {
+    const own = store.db.query("SELECT 1 FROM agents WHERE card_id = ? AND state IN ('queued','running')").get(c.id);
+    if (own) onGrouped(c.id, key); // a card's own run never shares the group's work
+  }
+  return { group: store.getGroup(key), agent: enqueueGroup(key, "start", actor) };
+}
+
+function queueGroupResume(key: string, uuid: string, reason: string, what: string) {
+  store.db.query("DELETE FROM agents WHERE group_key = ? AND state = 'queued' AND resume_uuid IS NOT NULL").run(key);
+  store.db.query("INSERT INTO agents (card_id, group_key, reason, resume_uuid, prompt) VALUES (NULL, ?, ?, ?, ?)").run(key, reason, uuid, groupResumePrompt(key, what));
+  const g = store.getGroup(key);
+  for (const c of g?.cards ?? []) store.addCardEvent(c.id, "agent_queued", "system", { reason: "resume", group: key, what });
+  queueMicrotask(tick);
+}
+
+// ---------- consolidation runs: one per settled burst ----------
+/** Starts the consolidation run for a burst that just closed (state consolidating). */
+export function enqueueConsolidation(burstId: number) {
+  const b = store.getBurst(burstId);
+  if (!b) throw new store.HttpError(404, `burst ${burstId} not found`);
+  if (store.db.query("SELECT 1 FROM agents WHERE burst_id = ? AND state IN ('queued','running')").get(burstId)) return;
+  store.db.query("INSERT INTO agents (card_id, burst_id, reason) VALUES (NULL, ?, 'consolidate')").run(burstId);
+  for (const id of b.cards) if (store.getCard(id)) store.addCardEvent(id, "agent_queued", "system", { reason: "consolidate", burst: burstId });
+  queueMicrotask(tick);
+}
+
+/** Closes the bursts that settled and queues their consolidation runs. Called on every tick (and by tests with a clock). */
+export function checkBursts(nowMs = Date.now()) {
+  const closed = store.closeDueBursts(nowMs);
+  for (const b of closed) {
+    const p = store.getProject(b.project_id)!;
+    if (autoEnabled(p) && p.repo_path) enqueueConsolidation(b.id);
+    else store.finishBurst(b.id, "Auto-agents are off: nothing consolidated.", "system");
+  }
+  return closed;
+}
+
+// ---------- merge ----------
+/** A duplicate was merged: its own runs stop; the kept card's agent (card or group) hears about it when it's in flight. */
+export function onMerged(dupId: number, keepId: number, notify: boolean) {
+  detach(dupId, `Card merged into #${keepId}.`, `the card was merged into #${keepId}`);
+  if (!notify) return;
+  const ev = store.eventsSince({ since: 0, card: keepId, kinds: ["merged"] }).filter((e) => e.payload.from === dupId).pop();
+  if (ev) route({ card_id: keepId, kind: "merged", actor: "system", payload: ev.payload });
 }
 
 function childEnv(cardId: number): Record<string, string> {
@@ -228,6 +335,8 @@ function settingsFor(repo: string): string {
 }
 
 function start(a: Agent) {
+  if (a.group_key) return startGroupRun(a);
+  if (a.burst_id) return startConsolidationRun(a);
   const c = store.getCard(a.card_id);
   if (!c) { finish(a, "failed", "card was deleted"); return; }
   const p = store.getProject(c.project_id)!;
@@ -252,6 +361,53 @@ function start(a: Agent) {
   store.addCardEvent(c.id, "agent_started", "system", { agent_id: a.id, session: uuid, resumed: !!resume });
 }
 
+function startGroupRun(a: Agent) {
+  const g = store.getGroup(a.group_key!);
+  if (!g || !g.cards.length) { finish(a, "failed", "group was deleted or is empty"); return; }
+  const p = store.getProject(g.project_id)!;
+  const anchor = g.cards[0].id; // the group's lane claims and branch use its first card's id
+  const uuid = a.resume_uuid ?? crypto.randomUUID();
+  const log = join(LOG_DIR, `group-${g.key}-run-${a.id}.jsonl`);
+  const prompt = a.prompt ?? groupBrief(g.key, uuid);
+  const args = [
+    "-p", prompt,
+    ...(a.resume_uuid ? ["--resume", a.resume_uuid] : ["--session-id", uuid, "--name", `Lanes group ${g.key}: ${g.title || g.cards.map((c) => "#" + c.id).join(" ")}`.slice(0, 80)]),
+    "--output-format", "stream-json", "--verbose",
+    "--permission-mode", "acceptEdits", "--allowedTools", ...TOOLS,
+    "--settings", settingsFor(p.repo_path!),
+  ];
+  const env = { ...childEnv(anchor), LANES_GROUP: g.key, FFFT_BUILD_OWNER: `lanes-group-${g.key}` };
+  const pid = launch(args, p.repo_path!, env, log);
+  if (!pid) { finish(a, "failed", `could not start ${CLAUDE}`); return; }
+  store.db.query("UPDATE agents SET state = 'running', session_uuid = ?, pid = ?, log_path = ?, started_at = ? WHERE id = ?")
+    .run(uuid, pid, log, new Date().toISOString(), a.id);
+  // The group's owner is now its Lanes agent (so `lanes wait --group` users and the board see who owns it).
+  store.db.query("UPDATE card_groups SET owner_session = ?, updated_at = ? WHERE key = ?").run(uuid, new Date().toISOString(), g.key);
+  for (const c of g.cards) store.addCardEvent(c.id, "agent_started", "system", { agent_id: a.id, session: uuid, resumed: !!a.resume_uuid, group: g.key });
+}
+
+function startConsolidationRun(a: Agent) {
+  const b = store.getBurst(a.burst_id!);
+  if (!b) { finish(a, "failed", "burst was deleted"); return; }
+  const p = store.getProject(b.project_id)!;
+  const uuid = crypto.randomUUID();
+  const log = join(LOG_DIR, `burst-${b.id}-run-${a.id}.jsonl`);
+  const args = [
+    "-p", consolidationBrief(b.id, uuid),
+    "--session-id", uuid, "--name", `Lanes burst ${b.id}: consolidate ${b.cards.map((c) => "#" + c).join(" ")}`.slice(0, 80),
+    "--output-format", "stream-json", "--verbose",
+    "--permission-mode", "acceptEdits", "--allowedTools", ...TOOLS,
+    "--settings", settingsFor(p.repo_path!),
+  ];
+  const env = { ...childEnv(0), LANES_BURST: String(b.id), FFFT_BUILD_OWNER: `lanes-burst-${b.id}` };
+  delete (env as any).LANES_CARD;
+  const pid = launch(args, p.repo_path!, env, log);
+  if (!pid) { finish(a, "failed", `could not start ${CLAUDE}`); return; }
+  store.db.query("UPDATE agents SET state = 'running', session_uuid = ?, pid = ?, log_path = ?, started_at = ? WHERE id = ?")
+    .run(uuid, pid, log, new Date().toISOString(), a.id);
+  for (const id of b.cards) if (store.getCard(id)) store.addCardEvent(id, "agent_started", "system", { agent_id: a.id, session: uuid, burst: b.id });
+}
+
 const getAgent = (id: number) => store.db.query("SELECT * FROM agents WHERE id = ?").get(id) as Agent | null;
 
 function alive(pid: number | null) {
@@ -274,7 +430,24 @@ function resultOf(log: string | null): { ok: boolean; text: string } | null {
 }
 
 function finish(a: Agent, state: string, summary: string) {
+  if (a.group_key || a.burst_id) {
+    try { finishShared(a, state, summary); }
+    finally { if (a.group_key) for (const c of store.getGroup(a.group_key)?.cards ?? []) reapClaims(c.id, "the group's run ended without releasing it"); }
+    return;
+  }
   try { finishInner(a, state, summary); } finally { reapClaims(a.card_id); }
+}
+
+/** A group or consolidation run ended. A consolidation run that didn't mark its burst done gets it marked done here. */
+function finishShared(a: Agent, state: string, summary: string) {
+  store.db.query("UPDATE agents SET state = ?, summary = ?, ended_at = ? WHERE id = ?").run(state, summary.slice(0, 4000), new Date().toISOString(), a.id);
+  const ids = a.group_key ? (store.getGroup(a.group_key)?.cards ?? []).map((c) => c.id) : (store.getBurst(a.burst_id!)?.cards ?? []);
+  for (const id of ids) if (store.getCard(id)) store.addCardEvent(id, "agent_finished", "system", { agent_id: a.id, state, summary: summary.slice(0, 6000), ...(a.group_key ? { group: a.group_key } : { burst: a.burst_id }) });
+  if (a.burst_id) {
+    const b = store.getBurst(a.burst_id);
+    if (b && b.state !== "done")
+      store.finishBurst(b.id, `Consolidation run ${state}${state === "done" ? " without marking the burst done" : ""}: cards still in Backlog are Hari's to move. ${summary.slice(0, 300)}`, "system");
+  }
 }
 
 const hasLiveRun = (cardId: number) => !!store.db.query("SELECT 1 FROM agents WHERE card_id = ? AND state IN ('queued','running')").get(cardId);
@@ -319,19 +492,28 @@ async function wakeLaneWaiters() {
     WHERE c.status LIKE 'Waiting for lane%' AND c.archived_at IS NULL AND c.group_key IS NULL
       AND EXISTS (SELECT 1 FROM agents a WHERE a.card_id = c.id)
       AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.card_id = c.id AND a.state IN ('queued','running'))
-    ORDER BY since`).all() as { id: number; project_id: number; since: string }[];
+    ORDER BY since`).all() as { id: number; project_id: number; since: string; group?: string }[];
+  // Groups Lanes runs whose agent ended "Waiting for lane" (on any of its cards) wait the same way.
+  const groups = store.db.query(`
+    SELECT g.key, g.project_id, (SELECT MAX(COALESCE(a.ended_at, a.created_at)) FROM agents a WHERE a.group_key = g.key) AS since
+    FROM card_groups g
+    WHERE EXISTS (SELECT 1 FROM cards c WHERE c.group_key = g.key AND c.archived_at IS NULL AND c.status LIKE 'Waiting for lane%')
+      AND EXISTS (SELECT 1 FROM agents a WHERE a.group_key = g.key AND a.session_uuid IS NOT NULL)
+      AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.group_key = g.key AND a.state IN ('queued','running'))`).all() as { key: string; project_id: number; since: string }[];
+  for (const g of groups) if (store.groupLanesOwned(g.key)) waiting.push({ id: 0, project_id: g.project_id, since: g.since, group: g.key });
+  waiting.sort((a, b) => String(a.since).localeCompare(String(b.since)));
   if (!waiting.length) return;
   lastLaneCheck = Date.now();
   laneCheckBusy = true;
   try {
-    const byProject = new Map<number, number[]>();
-    for (const w of waiting) byProject.set(w.project_id, [...(byProject.get(w.project_id) ?? []), w.id]);
+    const byProject = new Map<number, typeof waiting>();
+    for (const w of waiting) byProject.set(w.project_id, [...(byProject.get(w.project_id) ?? []), w]);
     for (const [pid, cards] of byProject) {
       const p = store.getProject(pid);
       const script = p?.repo_path ? join(p.repo_path, "scripts/lane_ready.sh") : "";
       if (!p || !autoEnabled(p) || !existsSync(script)) continue;
       // Cards with a queued or running run keep their claims; passing them means lane_ready.sh never calls back into us.
-      const active = (store.db.query("SELECT DISTINCT card_id FROM agents WHERE state IN ('queued','running')").all() as { card_id: number }[]).map((r) => r.card_id);
+      const active = (store.db.query("SELECT DISTINCT COALESCE(card_id, (SELECT MIN(c.id) FROM cards c WHERE c.group_key = agents.group_key)) AS card_id FROM agents WHERE state IN ('queued','running')").all() as { card_id: number | null }[]).map((r) => r.card_id).filter(Boolean);
       const proc = Bun.spawn(["/bin/bash", script], { cwd: p.repo_path!, env: { ...process.env, FFFT_LANE_ACTIVE_CARDS: active.join(" ") }, stdout: "pipe", stderr: "pipe" });
       const timer = setTimeout(() => proc.kill(), 60_000);
       const out = await new Response(proc.stdout).text();
@@ -340,12 +522,22 @@ async function wakeLaneWaiters() {
       const ready = out.split("\n").filter((l) => /^lane-\d+: READY$/.test(l.trim())).map((l) => l.split(":")[0]);
       // Runs already woken for a lane that haven't claimed one yet (queued, or started in the last 5 minutes).
       const claimed = claimedCards();
-      const pending = (store.db.query(`SELECT a.card_id FROM agents a JOIN cards c ON c.id = a.card_id
-        WHERE a.reason = 'lane free' AND c.project_id = ?
+      const pending = (store.db.query(`SELECT COALESCE(a.card_id, (SELECT MIN(c2.id) FROM cards c2 WHERE c2.group_key = a.group_key)) AS card_id
+        FROM agents a LEFT JOIN cards c ON c.id = a.card_id LEFT JOIN card_groups g ON g.key = a.group_key
+        WHERE a.reason = 'lane free' AND COALESCE(c.project_id, g.project_id) = ?
           AND (a.state = 'queued' OR (a.state = 'running' AND a.started_at > ?))`).all(pid, new Date(Date.now() - 5 * 60_000).toISOString()) as { card_id: number }[])
         .filter((r) => !claimed.has(String(r.card_id))).length;
       const slots = Math.max(0, ready.length - pending);
-      for (const cardId of cards.slice(0, slots)) {
+      for (const w of cards.slice(0, slots)) {
+        if (w.group) {
+          const uuid = lastGroupSession(w.group);
+          if (uuid && !liveGroupRun(w.group)) {
+            queueGroupResume(w.group, uuid, "lane free", `a build lane is free (${ready.join(", ")} READY just now). Claim one with lane_claim.sh and carry on; if someone beat you to it, set "Waiting for lane" again and end.`);
+            store.db.query("UPDATE agents SET reason = 'lane free' WHERE group_key = ? AND state = 'queued'").run(w.group);
+          }
+          continue;
+        }
+        const cardId = w.id;
         if (hasLiveRun(cardId)) continue;
         const what = `a build lane is free (${ready.join(", ")} READY just now). Claim one with lane_claim.sh and carry on; if someone beat you to it, set "Waiting for lane" again and end.`;
         const last = store.db.query("SELECT * FROM agents WHERE card_id = ? AND session_uuid IS NOT NULL ORDER BY id DESC LIMIT 1").get(cardId) as Agent | null;
@@ -430,7 +622,8 @@ export function joinGroup(key: string, cards: unknown[], actor: store.Actor) {
 export const hasAnswerTimer = (cardId: number) => answerTimers.has(cardId);
 
 export function stop(cardId: number) {
-  const a = latestForCard(cardId);
+  const gk = store.getCard(cardId)?.group_key;
+  const a = (gk && liveGroupRun(gk)) || latestForCard(cardId); // a grouped card's Stop stops its group's run
   if (!a || !["queued", "running"].includes(a.state)) throw new store.HttpError(409, `no running agent for card ${cardId}`);
   if (a.pid && alive(a.pid)) { try { process.kill(-a.pid, "SIGTERM"); } catch { try { process.kill(a.pid, "SIGTERM"); } catch {} } }
   finish(a, "stopped", "Stopped from Lanes.");
@@ -471,6 +664,8 @@ export function tick() {
     }
     // 2. Resume cards waiting for a build lane once one is READY (async; queues runs for step 3 on a later tick).
     void wakeLaneWaiters();
+    // 2b. Bursts that settled (time passed, a TestFlight poll since, triage over) get their consolidation run.
+    try { checkBursts(); } catch (e) { console.error("bursts:", e); }
     // 3. Start queued runs up to the limit.
     let running = (store.db.query("SELECT COUNT(*) AS n FROM agents WHERE state = 'running'").get() as any).n as number;
     // A card resumed because a lane just freed up goes first, while the lane is still free.
@@ -478,10 +673,17 @@ export function tick() {
     if (queued.length && !authOk()) return;
     for (const a of queued) {
       if (running >= MAX_RUNNING) break;
-      // Never two runs on one card (they'd share a session).
-      if (store.db.query("SELECT 1 FROM agents WHERE card_id = ? AND state = 'running'").get(a.card_id)) continue;
-      const qc = store.getCard(a.card_id);
-      if (qc?.archived_at || qc?.group_key) { store.db.query("DELETE FROM agents WHERE id = ?").run(a.id); continue; }
+      // Never two runs on one card, group or burst (they'd share a session).
+      if (a.group_key) {
+        if (store.db.query("SELECT 1 FROM agents WHERE group_key = ? AND state = 'running'").get(a.group_key)) continue;
+        if (!store.getGroup(a.group_key)) { store.db.query("DELETE FROM agents WHERE id = ?").run(a.id); continue; }
+      } else if (a.burst_id) {
+        if (store.db.query("SELECT 1 FROM agents WHERE burst_id = ? AND state = 'running'").get(a.burst_id)) continue;
+      } else {
+        if (store.db.query("SELECT 1 FROM agents WHERE card_id = ? AND state = 'running'").get(a.card_id)) continue;
+        const qc = store.getCard(a.card_id);
+        if (qc?.archived_at || qc?.group_key) { store.db.query("DELETE FROM agents WHERE id = ?").run(a.id); continue; }
+      }
       start(a);
       running++;
     }
@@ -499,7 +701,8 @@ export function startRunner() {
 
 /** Human-readable transcript lines from a run's stream-json log. */
 export function readableLog(cardId: number, agentId?: number, max = 300): { agent: Agent | null; lines: string[] } {
-  const a = agentId ? getAgent(agentId) : latestForCard(cardId);
+  const gk = store.getCard(cardId)?.group_key;
+  const a = agentId ? getAgent(agentId) : (gk && latestForGroup(gk)) || latestForCard(cardId);
   if (!a?.log_path || !existsSync(a.log_path)) return { agent: a, lines: [] };
   const lines: string[] = [];
   for (const raw of readFileSync(a.log_path, "utf8").split("\n")) {

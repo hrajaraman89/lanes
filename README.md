@@ -109,6 +109,7 @@ lanes card update <id> [--lane L] [--status TEXT] [--session ID] [--title T] [--
                   [--spec-file f.md | --spec TEXT] [--start-agent]
                   [--needs-hari yes|no] [--needs-hari-reason "<why>"] [--json]
 lanes card approve <id>               # auto-approve a Review card that doesn't need Hari (see "Needs Hari?")
+lanes card merge <dup> --into <keep>  # fold a duplicate into the card that's kept (see "Bursts")
 lanes card get <id> [--json]          # --json includes links, questions, attachments, events, lanes
 lanes card claim <id> [session-id]    # take ownership; defaults to this Claude session's ids
 lanes card brief <id>                 # starting prompt for the card's own session
@@ -130,6 +131,10 @@ lanes group create <key> --project P --session local_x [--title T] [--cards 52,5
 lanes group add|remove <key> <card...>
 lanes group set-session <key> <session>
 lanes group list [--project P] | get <key> | delete <key>
+lanes group start <key>               # one Lanes agent builds the whole group (see "Group agent")
+
+lanes burst list [--project P] [--state open|consolidating|done] | get <id>
+lanes burst done <id> [--summary "…"] # the consolidation run's last step
 
 lanes wait [--project P] [--card ID] [--group KEY] [--kind K[,K]] [--since EVENT_ID] [--timeout 3000s]
 ```
@@ -146,6 +151,7 @@ Agents move cards: the orchestrator takes a card Backlog → Ready → Building,
 - into In Build, or Approved/In Build → Shipped (only the TestFlight build hooks do that, below);
 - Backlog/Ready/Building → Shipped (skipping Review), unless the status starts "Closed:" (a no-change close; any code change, test-only included, goes through Review);
 - into Building or later while a mockup waits for his Approve (no app code before it), and any forward move while a question with no default is open (409);
+- any forward move of a Backlog card whose burst hasn't been consolidated yet (409), except by that burst's consolidation run (see "Bursts");
 - archiving or unarchiving (Hari only), and the Rework button. Approve is his too, except the auto-approve of a card that doesn't need him (below).
 
 An agent's move leaves the card's status alone unless it passes `--status` (Hari's moves set "Moved to <lane> by Hari…"). An agent's move to Ready starts no auto-agent on its own; `lanes card update <id> --lane Ready --start-agent` is the orchestrator's deliberate "build it", which starts the build run like Hari's move does (never for a grouped card).
@@ -160,9 +166,24 @@ Moving into Review needs a screenshot attached during this build, or a status st
 - no risk area: persisted data, SwiftData models or migrations, backup or sync, purchases/subscriptions, AI prompts or the Cloudflare worker, watch connectivity, anything that deletes user data;
 - the evidence settles it alone: a screenshot of the reported symptom fixed, tests green, nothing material untested.
 
-With **no**, neither of Hari's two steps is needed: the agent moves the card Backlog → Ready itself and builds it in the same run (no `--start-agent`: it's already running, and `--start-agent` on such a card with a live run queues nothing), then in Review re-checks (change grew or evidence shaky → it sets yes and waits) and approves it with `lanes card approve <id>` (`POST /api/cards/:id/approve` as actor=claude). Lanes allows that only when the card is in Review, `needs_hari` is `no`, it has a screenshot attached during this build or entered Review with a "No screenshot: …" status (the same check as the move into Review), and no question or mockup is open; anything else is a 403 ("needs Hari: wait for his Approve"). It does what Hari's Approve does (moves the card to Approved, sets `approved_at`, fires `approved`), with actor claude, status "Auto-approved (doesn't need Hari): <reason>; landing on main." and payload `{auto: true, reason}`, and the agent lands and ships it as after his Approve. With **yes** (or unset) nothing changes: it stops in Backlog and waits for his Approve.
+With **no**, neither of Hari's two steps is needed: the agent moves the card Backlog → Ready itself (for a card that arrived in a burst, the consolidation run does that once the burst settles: see "Bursts") and builds it in the same run (no `--start-agent`: it's already running, and `--start-agent` on such a card with a live run queues nothing), then in Review re-checks (change grew or evidence shaky → it sets yes and waits) and approves it with `lanes card approve <id>` (`POST /api/cards/:id/approve` as actor=claude). Lanes allows that only when the card is in Review, `needs_hari` is `no`, it has a screenshot attached during this build or entered Review with a "No screenshot: …" status (the same check as the move into Review), and no question or mockup is open; anything else is a 403 ("needs Hari: wait for his Approve"). It does what Hari's Approve does (moves the card to Approved, sets `approved_at`, fires `approved`), with actor claude, status "Auto-approved (doesn't need Hari): <reason>; landing on main." and payload `{auto: true, reason}`, and the agent lands and ships it as after his Approve. With **yes** (or unset) nothing changes: it stops in Backlog and waits for his Approve.
 
 Hari can set it too: **Hold for me** on the card page sets yes (actor=human). Once Hari has set yes, an agent can't set it back to no or clear it (403); an agent can always raise no → yes. Hari's **Rework** also sets it to yes (by Hari), so a reworked card waits for his Approve. The card tile and page show an **Auto-ship** chip while it's no (the page shows the reason and the Hold button).
+
+**Bursts: settle, then consolidate.** Feedback comes in quick-fire bursts with duplicates, contradictions and several cards on one screen, so nothing from a burst builds until it has settled and been sorted. In a project with auto-agents on, every new Backlog card from `POST /api/backlog` (TestFlight, "+ Add", email, `lanes backlog add`) joins its sender's burst: the open burst from the same source and sender (`testflight:<tester>`, `ui:`, …) whose newest card was submitted at most `LANES_SETTLE_MIN` (10) minutes before it, else a new one. The submission time is TestFlight's "Sent" time from the card's text, else the time it was captured (`cards.submitted_at`). Each new card pushes the burst's `settles_at` to 10 min past its newest submission. A burst closes once all of these hold:
+- `settles_at` has passed;
+- for a TestFlight burst, a TestFlight poll has completed after `settles_at` (`last_ok_poll_at` in the project's TestFlight settings);
+- every card still in Backlog is triaged: a status is set (not "Queued…") and no triage run is queued or running.
+
+While a burst is open, every forward move of its Backlog cards by an agent gets **409 "burst open until <settles_at>; consolidation pending"**, whatever its needs_hari says. Hari's own moves are never blocked, and a card he moves on leaves the burst's reckoning. The board shows **Settling · until hh:mm** (then **Consolidating**) on those cards, and "Waiting on you" leaves them out until consolidation is done. TestFlight is polled every `LANES_TESTFLIGHT_BURST_INTERVAL_MIN` (2) minutes while any burst is open, else every `LANES_TESTFLIGHT_INTERVAL_MIN` (10). Bursts live in the `bursts` table (id, project, source, cards, first/last submission, `settles_at`, state `open` → `consolidating` → `done`, summary).
+
+When a burst closes, Lanes starts one headless **consolidation run** (the same runner, limits and guardrails as triage: read-only on the repo, no build lane). Its brief (`consolidationBrief` in `src/brief.ts`) holds the burst's cards and every open card in the project from Backlog through Review, with specs, triage notes and attachment paths (it reads the screenshots). Its `lanes` commands carry `X-Lanes-Burst: <id>` (from `LANES_BURST`), the only thing that lets an agent move that burst's cards out of Backlog. It:
+1. **merges duplicates**: `lanes card merge <dup> --into <keep>` (`POST /api/cards/:dup/merge {into}`). Lanes copies the duplicate's attachments and appends its spec ("Merged from #N: …") to the kept card, closes the duplicate in Shipped with "Closed: merged into #<keep>." (like a no-change close, recorded as system, after stopping its runs), and records `merged` on both cards. The kept card may be in flight (Building or Review): it gets a comment and its agent (card or group) is resumed with the news. A card can't be merged into one that's Approved or later;
+2. **flags contradictions**: one `lanes ask` on the newer card with default "the later report wins", and needs_hari yes on both;
+3. **groups** related cards by screen and files (about 5 pointed cards, or 1 structural plus up to 2 pointed, per group; bigger clusters split by file; a single card stays ungrouped) with `lanes group create … --cards …` and no session;
+4. **fans out**: a group whose cards are all "no" moves to Ready and starts with `lanes group start <key>`; an ungrouped "no" card moves to Ready with `--start-agent`; "yes" cards stay in Backlog for Hari.
+
+It logs its decision on each card and ends with `lanes burst done <id> --summary "…"`. If the run ends without that, Lanes marks the burst done itself; a "no" card left in Backlog then shows in "Waiting on you" for Hari.
 
 **Approved → In Build → Shipped (the build hooks).** In Approved the agent lands the card on main: status "Landing on main.", then "On main (<sha>), waiting for next TestFlight." Two hooks move landed cards on; both take `--build "<version> (<build>)"` and the build's commit (`--sha`, or the tag `v2.22.0-31` without it) and check each card's "On main (<sha>)" commit is an ancestor of it (actor=system):
 - `lanes building --build "2.22.0 (31)" --sha <build commit>` (`POST /api/projects/:key/building {build, sha}`), right before the archive/upload starts: Approved cards in the build → **In Build** with "In TestFlight build 2.22.0 (31), uploading." (events `lane_moved` via testflight and `in_build`, which records the landed sha). In Build cards from an earlier attempt that never uploaded are relabelled with the new build.
@@ -216,6 +237,8 @@ Event kinds and payloads:
 | `in_build` | `{build, sha, build_sha}`: `lanes building` put the card in a TestFlight build that's uploading |
 | `shipped` | `{build, sha, build_sha}` (actor system): the card is in that TestFlight build |
 | `archived` / `unarchived` | `{title, lane, reason}` / `{title, from, to}`: Hari archived the card / put it back in Backlog |
+| `merged` | `{into, title, keep_title}` on the duplicate, `{from, title, attachments}` on the kept card |
+| `burst_closed` / `burst_done` | `{burst, cards}` / `{burst, summary}` (system or claude) |
 | `rework` | `{text, from, to}`: Hari tapped Rework; the card is back in Building |
 | `answered` | `{question_id, question, answer}` |
 | `commented` | `{text}` |
@@ -231,7 +254,7 @@ The cursor is the event id. Pass the largest `id` you printed as `--since` on th
 
 ## TestFlight feedback → Backlog
 
-Screenshot feedback you send from TestFlight (screenshot, markup, comment) and crash reports testers submit go to Apple, so this works off Wi-Fi. Every 10 minutes the server pulls new ones from the App Store Connect API. Each becomes a Backlog card (`via testflight`) with these parts:
+Screenshot feedback you send from TestFlight (screenshot, markup, comment) and crash reports testers submit go to Apple, so this works off Wi-Fi. Every 10 minutes (every 2 while a burst is open, see "Bursts") the server pulls new ones from the App Store Connect API. Each becomes a Backlog card (`via testflight`) with these parts:
 - the comment as the title and note;
 - build, tester, device and OS details;
 - the screenshots, or the crash log as a `.crash` file, attached. Crash cards are titled from the report itself, e.g. `Crash: EXC_BREAKPOINT in ExerciseMiniSet.id.getter (2.22.0 (20))`, and the note shows the crashed thread's top frames.
@@ -275,7 +298,7 @@ Turn on with `lanes project auto ffft --on` (needs the project's repo path). Fro
 
 What a run does (the brief is in `src/brief.ts`, `agentBrief`):
 
-1. **Triage** (read-only). **pointed**: a specific fix or small upgrade inside existing code. **structural**: model or persisted-state changes, contract changes, new screens or flows, redesigns, open product questions, or anything unsure. It retitles the card, logs the verdict and root cause, may ask questions (each with a default), and decides **Needs Hari?** (see Hari's gates). With needs_hari yes it stops in Backlog and builds nothing. With no it moves the card to Ready itself and goes straight on to step 3 in the same run.
+1. **Triage** (read-only). A card that arrived in a burst always stops in Backlog after triage; the burst's consolidation run moves it on (see "Bursts"). **pointed**: a specific fix or small upgrade inside existing code. **structural**: model or persisted-state changes, contract changes, new screens or flows, redesigns, open product questions, or anything unsure. It retitles the card, logs the verdict and root cause, may ask questions (each with a default), and decides **Needs Hari?** (see Hari's gates). With needs_hari yes it stops in Backlog and builds nothing. With no it moves the card to Ready itself and goes straight on to step 3 in the same run.
 2. **It's moved to Ready**, by Hari or by an orchestrator with `--start-agent` (or by the agent itself when needs_hari is no). Lanes resumes the run (or starts one), which claims a build lane (`scripts/lane_claim.sh`) and moves the card to Building itself. If no lane is READY it sets "Waiting for lane" and ends; Lanes resumes it when one frees up.
 3. **Building.** A new screen or a redesign first gets an HTML mockup and a `--mockup` question; the run ends until Hari taps Approve or Rework. Pointed fixes skip that. It builds and tests through `./build.sh` / `./run_ui_test.sh`, attaches screenshots of the changed screen, releases the lane, and moves the card to **Review**.
 4. **Review.** Hari taps **Approve** or **Rework** (with a comment). A card with needs_hari no is re-checked by the agent and approved with `lanes card approve` instead, in the same run; it then lands and ships exactly as after Hari's Approve.
@@ -287,7 +310,7 @@ If it gets stuck, it commits to its branch, hands the lane back, asks on the car
 
 Lanes resumes the card's own session (`claude -p --resume <session>`) when Hari (or an orchestrator with `--start-agent`) moves it to Ready, taps Approve or Rework (on the evidence or a mockup), answers its questions, or comments. Answers sent together with the card's single **Send answers** button make one resume right away (blanks stay open); an answer sent on its own resumes once nothing is left open, or 2 minutes after the last answer. A question left open for 12 h gets its default and resumes the run too. **Run again** also continues the same session rather than starting over.
 
-A resume waits if the card's previous run is still going. "Waiting on you" on the board lists every card with an open question, a mockup to approve, a "Blocked:" status, a card in Review that Hari hasn't approved, or a Backlog card whose triage is done (ready for him to move to Ready). Cards with needs_hari no are left out of the last two: they move to Ready and get approved on their own.
+A resume waits if the card's previous run is still going. "Waiting on you" on the board lists every card with an open question, a mockup to approve, a "Blocked:" status, a card in Review that Hari hasn't approved, or a Backlog card whose triage is done (ready for him to move to Ready). Cards with needs_hari no are left out of the last two: they move to Ready and get approved on their own. Backlog cards whose burst is still settling or consolidating are left out too; once it's done, a "no" card still in Backlog is listed again.
 
 **Guardrails.** Every run gets a permission rule that denies file edits inside the project's repo path (the primary checkout other sessions share), and its brief says triage and mockups are read-only. All code changes happen in a claimed build lane. Runs launch fully detached (own session, parent re-homed to launchd), so nothing that stops Lanes can kill them.
 
@@ -308,10 +331,11 @@ Cards on the same screen or the same files can share one worker. The orchestrato
 lanes group create focus-set-card --project ffft --title "Focus set card" --session local_abc --cards 52,53,54
 ```
 
-- **No per-card agent.** Lanes never enqueues or resumes a grouped card's own agent: no build run on the Ready move, no resume on answers, comments, Approve or Rework, no idle-answer timer, no defaults-applied resume, no "lane free" wake-up. Joining a group stops the card's queued or running triage. `lanes agent start` on a grouped card is refused.
+- **No per-card agent.** Lanes never enqueues or resumes a grouped card's own agent (a group Lanes runs gets a group agent instead: see "Group agent" below): no build run on the Ready move, no resume on answers, comments, Approve or Rework, no idle-answer timer, no defaults-applied resume, no "lane free" wake-up. Joining a group stops the card's queued or running triage. `lanes agent start` on a grouped card is refused.
 - **The owner gets the events** with `lanes wait --group <key> --since <cursor>` (each event carries `card.group` and `card.group_session`). Lanes has no way to message a session directly, so the owner must be waiting.
 - **Each card stays its own card:** its own questions, evidence, Review and Approve / Rework. Hari's gates don't change. The owner decides needs_hari for each card and, for one that's no, does the auto-approve itself with `lanes card approve <id>` (same rule as above). A human move's status reads "Moved to Ready by Hari; group <key> owner notified."
 - **Board:** grouped cards show a ⧉ group chip; **Open session** on a grouped card opens the owner session.
+- **Group agent.** `lanes group start <key>` (`POST /api/groups/:key/start`) runs one headless Lanes agent that owns the whole group (`groupBrief` in `src/brief.ts`): one branch (`item/lanes-<first card>-<key>`), one claimed build lane (claimed under the group's first card), each card's own evidence, Review and Approve (or `lanes card approve` for a "no" card), the same gates, and one landing once every built card is approved. It counts against `LANES_AGENT_MAX` like any run. It works for a group with no owner session, or one whose owner is the group's own Lanes run (Lanes sets `owner_session` to the run's session when it starts). For such a group, answers, comments, Approve, Rework, defaults applied and a move to Ready on any of its cards resume the group's agent, or start it if it never ran, the way per-card events resume a card agent. A group owned by a `local_…` session or another orchestrator keeps the behaviour above (`group start` is refused with 409). Group runs and consolidation runs are rows in `agents` with `card_id` NULL and `group_key` / `burst_id` set (the table was migrated to allow that); a grouped card's page shows the group run.
 - `lanes group remove <key> <card>` (or `lanes group delete <key>`) returns cards to normal auto-agent behaviour from the next event on (it doesn't restart triage; `lanes agent start <card>` does). `lanes group set-session` hands a group to another session.
 
 ## One Claude session per card
@@ -372,7 +396,10 @@ Every route is under `/api` and speaks JSON. Requests count as `actor=claude` un
 - `GET /projects/:key/playbook`
 - `POST /cards/:id/questions` `{text, choices, default, kind: question|mockup}`
 - `POST /questions/:id/answer` `{answer}` (a mockup takes "Approve" or "Rework: <comment>", from Hari only)
-- `PATCH /cards/:id` also takes `{needs_hari: "yes"|"no"|null, needs_hari_reason}`
+- `PATCH /cards/:id` also takes `{needs_hari: "yes"|"no"|null, needs_hari_reason}`; header `X-Lanes-Burst: <id>` marks a consolidation run's moves
+- `POST /cards/:id/merge` `{into}`
+- `POST /groups/:key/start`
+- `GET /bursts?project=&state=`, `GET /bursts/:id` (with `blocker`: why it hasn't closed), `POST /bursts/:id/done` `{summary}`
 - `POST /cards/:id/approve` (moves it to Approved; Hari, or actor=claude for a card that doesn't need him), `POST /cards/:id/rework` `{comment}` (Hari only)
 - `POST /cards/:id/archive` `{reason}`, `POST /cards/:id/unarchive` (Hari only)
 - `POST /projects/:key/shipped` `{build, sha}` (the TestFlight build hook)
