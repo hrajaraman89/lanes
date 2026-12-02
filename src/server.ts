@@ -139,8 +139,10 @@ async function api(req: Request, url: URL): Promise<Response> {
       // A consolidation run's CLI sends X-Lanes-Burst: it may move that burst's cards out of Backlog.
       const burstRun = Number(req.headers.get("x-lanes-burst")) || null;
       const card = store.updateCard(id, patch, actor, { burstRun });
-      // An orchestrator's deliberate move to Ready (--start-agent) starts the build agent like Hari's move would.
-      if (start_agent && actor !== "human" && before && card.lane !== before.lane)
+      // An orchestrator's --start-agent starts the build agent like Hari's move to Ready would, whether this call moved
+      // the card into Ready or it was already there (a card created in Ready). onOrchestratorReady refuses anything
+      // not in Ready and never queues a second run, and it says why it didn't start.
+      if (start_agent && actor !== "human" && before)
         return json({ ...card, agent_start: agents.onOrchestratorReady(id, before.lane) });
       return json(card);
     }
