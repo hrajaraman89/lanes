@@ -1405,13 +1405,21 @@ export function ask(cardId: number, text: string, choices: string[] | null, acto
   return { ...r, choices };
 }
 
+/** Hari's notes on a mockup Approve ("Approve with comments: <notes>"); "" for a plain Approve or a Rework. */
+export function mockupApprovalNote(answer: string): string {
+  const t = (answer ?? "").trim();
+  if (!/^approve\b/i.test(t)) return "";
+  return t.replace(/^approve(\s+with\s+comments)?\W*/i, "").trim();
+}
+
 export function answer(questionId: number, text: string, actor: Actor) {
   const q: any = db.query("SELECT * FROM questions WHERE id = ?").get(questionId);
   if (!q) throw new HttpError(404, `question ${questionId} not found`);
   if (!text.trim()) throw new HttpError(400, "answer is empty");
   if (q.kind === "mockup") {
     if (actor === "claude") throw new HttpError(403, "Only Hari approves a mockup. Leave the question open and stop.");
-    if (!/^(approve|rework)\b/i.test(text.trim())) throw new HttpError(400, 'a mockup answer is "Approve" or "Rework: <what to change>"');
+    if (!/^(approve|rework)\b/i.test(text.trim())) throw new HttpError(400, 'a mockup answer is "Approve", "Approve with comments: <notes>" or "Rework: <what to change>"');
+    if (/^approve with comments\b/i.test(text.trim()) && !mockupApprovalNote(text)) throw new HttpError(400, "Approve with comments needs a comment: say what to change while building");
     if (/^rework\b/i.test(text.trim()) && !text.trim().replace(/^rework\W*/i, "")) throw new HttpError(400, "Rework needs a comment: say what to change");
   }
   db.transaction(() => {

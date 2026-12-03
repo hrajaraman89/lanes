@@ -533,6 +533,7 @@ function yourMove(c) {
     ${latestText ? `<div class="ym-latest"><span class="ym-label">Latest${latest ? ` · ${ago(latest.created_at)}` : ""}</span><div class="md">${latestHTML}</div></div>` : ""}
     ${mockups.map((q) => `<div class="ym-note">${esc(q.text)}</div><div class="ym-actions">
         <button class="btn primary" data-mockup-approve="${q.id}">Approve mockup</button>
+        <button class="btn" data-mockup-approve-comments="${q.id}">Approve with comments…</button>
         <button class="btn" data-mockup-rework="${q.id}">Rework…</button></div>`).join("")}
     ${others.length ? `<div class="ym-note">Answer the open questions below. Unanswered ones take their default after ${c.question_default_hours ?? 12} h.</div>` : ""}
     <div class="ym-actions">
@@ -878,6 +879,14 @@ $("#sheet").addEventListener("click", async (e) => {
   if (ma) {
     await api("POST", `/api/questions/${ma.dataset.mockupApprove}/answer`, { answer: "Approve" });
     toast("Mockup approved");
+    return refresh(state.card.id);
+  }
+  const mc = t.closest("[data-mockup-approve-comments]");
+  if (mc) {
+    const note = (prompt("Approve with comments: what should change while building? (e.g. which variant to build)") || "").trim();
+    if (!note) return toast("Approve with comments needs a comment");
+    await api("POST", `/api/questions/${mc.dataset.mockupApproveComments}/answer`, { answer: `Approve with comments: ${note}` });
+    toast("Mockup approved with comments");
     return refresh(state.card.id);
   }
   const mr = t.closest("[data-mockup-rework]");

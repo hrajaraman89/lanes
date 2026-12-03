@@ -53,7 +53,7 @@ Start with cursor ${cursor}. Each line it prints is one event as JSON (lane_move
 
 - \`lanes card update ${c.id} --status "…"\`: one or two plain sentences on where things stand. Update it whenever that changes. A status describes only this card's own state and next step: never mention other cards or their states (that goes stale), and never say "move to X" once the card is already in X. When Hari moves the card, Lanes replaces the status with "Moved to <lane> by Hari"; write a fresh one as soon as you act on the move.
 - \`lanes card update ${c.id} --lane <Lane>\`: only for the moves the playbook gives to you. Move your own card out of Backlog after triage unless you held it (\`--hold\`) or its burst is still open (below); Lanes moves any triaged, unheld card on its own anyway. Never move a card into Approved (Hari's Approve does that), never forward out of Review, never into In Build or Shipped from Approved/In Build (the TestFlight build hooks do that), never skip Review for a code change. Lanes answers those with a 403: do what it says and stop.
-- \`lanes ask ${c.id} "question" --choices "a,b" --default a\`: only real product/UX choices, always with a default. Hari answers from his phone; after ${store.QUESTION_DEFAULT_HOURS} h Lanes applies the default. A mockup to approve: attach the HTML, then \`lanes ask ${c.id} "<what it shows>" --mockup\` (Approve / Rework, never defaulted).
+- \`lanes ask ${c.id} "question" --choices "a,b" --default a\`: only real product/UX choices, always with a default. Hari answers from his phone; after ${store.QUESTION_DEFAULT_HOURS} h Lanes applies the default. A mockup to approve: attach the HTML, then \`lanes ask ${c.id} "<what it shows>" --mockup\` (Approve, Approve with comments or Rework, never defaulted).
 - \`lanes link add ${c.id} <label> <url>\`, \`lanes attach ${c.id} <file>\`, \`lanes log ${c.id} "note"\`, \`lanes card update ${c.id} --branch <branch> --spec-file <f.md>\`.
 
 ## Playbook (lanes: ${p.lanes.join(" → ")})
@@ -143,7 +143,7 @@ ${held ? `**The card is in Backlog and arrived in burst ${burst!.id}** (${burst!
 Pointed fixes and changes without a new or redesigned screen skip this step. Otherwise, before any app code:
 1. \`lanes card update ${c.id} --lane Building --status "Mockup ready for approval: <what it shows, one line>."\` (no lane needed for a mockup).
 2. Write an HTML mockup to a temp file outside ${repo} (follow docs-for-md/design-system.md), \`lanes attach ${c.id} <file.html>\`, then \`lanes ask ${c.id} "Approve this mockup? <what to look at>" --mockup\`.
-3. End the run. Hari taps Approve (you're resumed to build it) or Rework with a comment (you're resumed to redo the mockup). Mockups are never auto-approved.
+3. End the run. Hari taps Approve (you're resumed to build it), Approve with comments (build it with his comments folded in, no new mockup round) or Rework with a comment (you're resumed to redo the mockup). Mockups are never auto-approved.
 
 # Step 3: build, then Review
 
@@ -199,7 +199,7 @@ The board is now ${p.lanes.join(" → ")}. The orchestrator (or Hari) moves card
 
 - **A build lane is free** (you were "Waiting for lane"): claim it and continue where you left off.
 - **Moved to Ready:** build it. Triage first if you haven't. New screen or redesign: post the mockup and wait for his Approve (step 2). Otherwise claim a lane, move the card to Building, build, attach evidence, and move it to Review (step 3).
-- **Mockup approved:** build it as approved (step 3). **Mockup rework:** redo the mockup with his comment and ask again with \`--mockup\`.
+- **Mockup approved:** build it as approved (step 3); if he approved with comments, fold them into the build without another mockup round. **Mockup rework:** redo the mockup with his comment and ask again with \`--mockup\`.
 - **Approve on your evidence** (the card is now in Approved): first \`cat ~/.ffft-lanes/hotfix-line\`; if it exists, set status "Ready to land: <item branch> <sha>" and stop (integration lands it). Otherwise land it (step 4): claim a lane first (none READY: status "Waiting for lane to land: <item branch> <sha>." and end; Lanes resumes you when one frees), then status "Landing on main.", rebase, build and test once, push to main, hand the lane back, status "On main (<sha>), waiting for next TestFlight.", then push_to_testflight.py unless another card is mid-landing or a push is running (its build hooks move the card to In Build, then Shipped). Don't move the card yourself.
 - **Needs Hari = no** (and still true after your re-check): after moving it to Review, approve it yourself with \`lanes card approve ${c.id}\` and land and ship it in the same run, as after his Approve. Needs Hari = yes: wait for his Approve as always; never set it back to no once Hari set it.
 - **Rework on your evidence:** it's back in Building. His comment says what to change. Claim a lane, cut a fresh branch from your item branch (\`git switch -c <new> <item branch>\`, then rebase on origin/main), fix, re-test, update the evidence, move it back to Review, and end.
