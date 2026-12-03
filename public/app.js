@@ -330,7 +330,7 @@ function stateChip(c) {
     if (lane === "building" || bl) return [`Building${bl ? ` · ${bl}` : ""}`, "agent"];
     return [lane === "backlog" ? "Triaging" : "Agent running", "agent"];
   }
-  if (/^Waiting for lane/i.test(s)) return ["Waiting for lane", "muted"];
+  if (/waiting for.*lane/i.test(s) && ["ready", "building", "approved"].includes(lane)) return ["Waiting for lane", "muted"];
   const held = c.waiting?.find((r) => /^held: /.test(r));
   if (lane === "backlog" && held) return ["Held · your call", "you"];
   if (lane === "backlog" && c.waiting?.some((r) => /^triaged/.test(r))) return ["Triaged · your move", "you"];

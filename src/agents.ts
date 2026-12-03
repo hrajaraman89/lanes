@@ -497,17 +497,20 @@ function reapClaims(cardId: number, why = "the card's run ended without releasin
 }
 
 /**
- * Cards whose run ended with status "Waiting for lane": once lanes are READY (per the project's own
+ * Cards whose run ended waiting for a build lane: once lanes are READY (per the project's own
  * scripts/lane_ready.sh), resume the oldest waiters, one per READY lane. Waiting uses no run slot.
+ * Matches "Waiting for lane…" and looser wordings like "Approved; waiting for a free lane to land…" (an
+ * Approved card that found no lane to land in), but only in lanes where an agent goes on to claim one.
  */
+export const WAITING_FOR_LANE_SQL = `lower(c.status) LIKE '%waiting for%lane%' AND lower(c.lane) IN ('ready','building','approved')`;
 let lastLaneCheck = 0;
 let laneCheckBusy = false;
-async function wakeLaneWaiters() {
+export async function wakeLaneWaiters() {
   if (laneCheckBusy || Date.now() - lastLaneCheck < LANE_CHECK_MS) return;
   const waiting = store.db.query(`
     SELECT c.id, c.project_id, (SELECT MAX(COALESCE(a.ended_at, a.created_at)) FROM agents a WHERE a.card_id = c.id) AS since
     FROM cards c
-    WHERE c.status LIKE 'Waiting for%lane%' AND c.archived_at IS NULL AND c.group_key IS NULL
+    WHERE ${WAITING_FOR_LANE_SQL} AND c.archived_at IS NULL AND c.group_key IS NULL
       AND EXISTS (SELECT 1 FROM agents a WHERE a.card_id = c.id)
       AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.card_id = c.id AND a.state IN ('queued','running'))
     ORDER BY since`).all() as { id: number; project_id: number; since: string; group?: string }[];
@@ -515,7 +518,7 @@ async function wakeLaneWaiters() {
   const groups = store.db.query(`
     SELECT g.key, g.project_id, (SELECT MAX(COALESCE(a.ended_at, a.created_at)) FROM agents a WHERE a.group_key = g.key) AS since
     FROM card_groups g
-    WHERE EXISTS (SELECT 1 FROM cards c WHERE c.group_key = g.key AND c.archived_at IS NULL AND c.status LIKE 'Waiting for%lane%')
+    WHERE EXISTS (SELECT 1 FROM cards c WHERE c.group_key = g.key AND c.archived_at IS NULL AND ${WAITING_FOR_LANE_SQL})
       AND EXISTS (SELECT 1 FROM agents a WHERE a.group_key = g.key AND a.session_uuid IS NOT NULL)
       AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.group_key = g.key AND a.state IN ('queued','running'))`).all() as { key: string; project_id: number; since: string }[];
   for (const g of groups) if (store.groupLanesOwned(g.key)) waiting.push({ id: 0, project_id: g.project_id, since: g.since, group: g.key });
