@@ -650,6 +650,40 @@ function buildHookSetup(projectRef: string, build: string, sha?: string | null) 
   return { p, label, buildSha, inBuild };
 }
 
+// ---------- Lanes-tool cards: no TestFlight ever ships them ----------
+/** The Lanes repo itself (this server's checkout); a card whose change landed here never appears in an app build. */
+export const TOOL_REPO = process.env.LANES_TOOL_REPO ?? join(import.meta.dir, "..");
+
+/**
+ * Approved cards whose change landed in the Lanes repo, not the project's app repo, close to Shipped on their own
+ * (card #108: they used to sit in Approved forever, since only the TestFlight `shipped` hook moves cards there and it
+ * only sees app commits). A card qualifies when a "(<sha>)" in its status is on the Lanes repo's main and is not a
+ * commit in the project's repo. Recorded as actor=system. Runs every agent tick.
+ */
+export function shipToolCards(toolRepo = TOOL_REPO): { id: number; sha: string }[] {
+  const shipped: { id: number; sha: string }[] = [];
+  const git = (repo: string, ...a: string[]) => Bun.spawnSync(["git", "-C", repo, ...a], { timeout: 10_000 }).success;
+  for (const p of listProjects()) {
+    const ap = laneIdx(p, APPROVED);
+    if (ap < 0 || !p.repo_path) continue;
+    const last = p.lanes[p.lanes.length - 1];
+    for (const c of listCards({ project: p.key, lane: p.lanes[ap] })) {
+      const shas = [...(c.status ?? "").matchAll(/\(([0-9a-f]{7,40})\)/gi)].map((m) => m[1]);
+      const sha = shas.find((s) => !git(p.repo_path!, "cat-file", "-e", `${s}^{commit}`) &&
+        git(toolRepo, "cat-file", "-e", `${s}^{commit}`) && git(toolRepo, "merge-base", "--is-ancestor", s, "main"));
+      if (!sha) continue;
+      db.transaction(() => {
+        db.query("UPDATE cards SET lane = ?, status = ?, position = (SELECT COALESCE(MAX(position), 0) + 1 FROM cards), updated_at = ? WHERE id = ?")
+          .run(last, `Live in Lanes (${sha}); Lanes-tool change, no TestFlight build needed.`, now(), c.id);
+        addEvent(c.id, "lane_moved", "system", { from: c.lane, to: last, title: c.title, via: "lanes-tool" });
+        addEvent(c.id, "shipped", "system", { build: "Lanes", sha });
+      })();
+      shipped.push({ id: c.id, sha });
+    }
+  }
+  return shipped;
+}
+
 // ---------- TestFlight feedback cards: resolved once the fix is in an uploaded build ----------
 /** The App Store Connect submission behind a card the TestFlight import made (key tf-shot-<id> / tf-crash-<id>). */
 export function feedbackOf(key: string | null | undefined): { id: string; type: "betaFeedbackScreenshotSubmissions" | "betaFeedbackCrashSubmissions" } | null {

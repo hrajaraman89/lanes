@@ -238,7 +238,7 @@ function renderTestflight() {
       ${meter ? `${meter.pct != null ? `<div class="tf-bar"><div class="tf-bar-fill" style="width:${meter.pct.toFixed(0)}%"></div></div>` : ""}<div class="tf-meter-label">Upload ${esc(meter.label)} <span class="tf-src">(${esc(meter.src)})</span></div>` : ""}
       <div class="tf-stages">${renderStages(cur)}</div>
     </div>` : ""}
-    ${tf.history?.length ? `<div class="tf-history"><div class="tf-hhead">Recent pushes</div>${tf.history.map((h) => `<div class="tf-hrow"><span class="tf-build">${esc(h.build)}</span><span class="state ${h.ok ? "ok" : "warn"}">${esc(h.ok ? "ready" : TF_STAGE[h.stage] || h.stage)}</span><span class="tf-hdur">${fmtDur(pushTotalSecs(h))}${uploadDur(h) != null ? ` · upload ${fmtDur(uploadDur(h))}` : ""}</span><span class="mtext">${ago(h.started_at)}</span></div>`).join("")}</div>` : ""}
+    ${tf.history?.length ? `<div class="tf-history"><div class="tf-hhead">Recent pushes</div>${tf.history.slice(0, 3).map((h) => `<div class="tf-hrow"><span class="tf-build">${esc(h.build)}</span><span class="state ${h.ok ? "ok" : "warn"}">${esc(h.ok ? "ready" : TF_STAGE[h.stage] || h.stage)}</span><span class="tf-hdur">${fmtDur(pushTotalSecs(h))}${uploadDur(h) != null ? ` · upload ${fmtDur(uploadDur(h))}` : ""}</span><span class="mtext">${ago(h.started_at)}</span></div>`).join("")}</div>` : ""}
   </details>`;
   el.querySelector("details").addEventListener("toggle", (e) => store.set("lanes-testflight-collapsed", e.target.open ? null : "1"));
 }
