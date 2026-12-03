@@ -1385,12 +1385,17 @@ export function addLink(cardId: number, label: string, url: string, actor: Actor
  * the text) that Lanes applies after QUESTION_DEFAULT_HOURS. kind "mockup": Approve / Rework on an attached
  * mockup; never auto-answered.
  */
-export function ask(cardId: number, text: string, choices: string[] | null, actor: Actor, opts: { kind?: string; default?: string | null } = {}) {
+export function ask(cardId: number, text: string, choices: string[] | null, actor: Actor, opts: { kind?: string; default?: string | null; variants?: string[] | null } = {}) {
   if (!getCard(cardId)) throw new HttpError(404, `card ${cardId} not found`);
   if (!text?.trim()) throw new HttpError(400, "question text is required");
   const kind = opts.kind === "mockup" ? "mockup" : "question";
   let def: string | null = null;
-  if (kind === "mockup") choices = ["Approve", "Rework"];
+  if (kind === "mockup") {
+    // A mockup showing variants (A/B/C) gets one "Approve variant X" choice per variant; Hari's buttons come from these.
+    const variants = [...new Set((opts.variants ?? []).map((v) => String(v).trim()).filter(Boolean))];
+    if (variants.some((v) => v.includes(":"))) throw new HttpError(400, "variant names can't contain ':'");
+    choices = variants.length ? [...variants.map((v) => `Approve variant ${v}`), "Rework"] : ["Approve", "Rework"];
+  }
   else {
     def = String(opts.default ?? "").trim() || text.match(/\(default:\s*([^)]+)\)/i)?.[1]?.trim() || null;
     if (!def && actor === "claude")
@@ -1405,11 +1410,23 @@ export function ask(cardId: number, text: string, choices: string[] | null, acto
   return { ...r, choices };
 }
 
+/**
+ * A mockup Approve, parsed: "Approve", "Approve with comments: <notes>", "Approve variant B" (optionally ": <notes>").
+ * null for a Rework (or anything that isn't an Approve).
+ */
+export function parseMockupApproval(answer: string): { variant: string | null; note: string } | null {
+  let t = (answer ?? "").trim();
+  if (!/^approve\b/i.test(t)) return null;
+  t = t.replace(/^approve\b/i, "");
+  const v = t.match(/^\s+variant\s+([^:]+?)\s*(?::|$)/i);
+  if (v) t = t.slice(v[0].length);
+  t = t.replace(/^\s*with\s+comments\b/i, "").replace(/^\W*/, "").trim();
+  return { variant: v ? v[1].trim() : null, note: t };
+}
+
 /** Hari's notes on a mockup Approve ("Approve with comments: <notes>"); "" for a plain Approve or a Rework. */
 export function mockupApprovalNote(answer: string): string {
-  const t = (answer ?? "").trim();
-  if (!/^approve\b/i.test(t)) return "";
-  return t.replace(/^approve(\s+with\s+comments)?\W*/i, "").trim();
+  return parseMockupApproval(answer)?.note ?? "";
 }
 
 export function answer(questionId: number, text: string, actor: Actor) {
@@ -1420,6 +1437,10 @@ export function answer(questionId: number, text: string, actor: Actor) {
     if (actor === "claude") throw new HttpError(403, "Only Hari approves a mockup. Leave the question open and stop.");
     if (!/^(approve|rework)\b/i.test(text.trim())) throw new HttpError(400, 'a mockup answer is "Approve", "Approve with comments: <notes>" or "Rework: <what to change>"');
     if (/^approve with comments\b/i.test(text.trim()) && !mockupApprovalNote(text)) throw new HttpError(400, "Approve with comments needs a comment: say what to change while building");
+    const variant = parseMockupApproval(text)?.variant;
+    const variants = (q.choices ? JSON.parse(q.choices) as string[] : []).filter((c) => /^approve variant /i.test(c)).map((c) => c.replace(/^approve variant /i, ""));
+    if (variant && variants.length && !variants.some((v) => v.toLowerCase() === variant.toLowerCase()))
+      throw new HttpError(400, `this mockup's variants are ${variants.join(", ")}: there's no variant "${variant}"`);
     if (/^rework\b/i.test(text.trim()) && !text.trim().replace(/^rework\W*/i, "")) throw new HttpError(400, "Rework needs a comment: say what to change");
   }
   db.transaction(() => {

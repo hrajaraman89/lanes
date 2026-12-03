@@ -165,7 +165,7 @@ async function api(req: Request, url: URL): Promise<Response> {
   }
   if ((r = p.match(/^\/api\/cards\/(\d+)\/questions$/)) && m === "POST") {
     const b = await body(req);
-    return json(store.ask(Number(r[1]), b.text, b.choices ?? null, actor, { kind: b.kind, default: b.default }), 201);
+    return json(store.ask(Number(r[1]), b.text, b.choices ?? null, actor, { kind: b.kind, default: b.default, variants: b.variants ?? null }), 201);
   }
   // Hari's buttons on a card in Review. Rework is his alone. Approve from an agent (actor=claude) is the auto-approve
   // of a card that doesn't need Hari (needs_hari 'no', evidence, nothing open); approveCard refuses anything else.

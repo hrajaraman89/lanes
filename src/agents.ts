@@ -156,13 +156,15 @@ export function describe(e: { kind: string; actor: string; payload: any }) {
     : e.kind === "approved" ? "he tapped Approve on your evidence: land it and ship it."
     : e.kind === "rework" ? `he tapped Rework on your evidence and it's back in ${e.payload.to}. His comment: "${e.payload.text}"`
     : e.kind === "merged" ? `card #${e.payload.from} ("${e.payload.title}") was merged into it as a duplicate: its report is now at the end of the spec${e.payload.attachments?.length ? ` and its files are attached` : ""}. Check your fix covers it.`
-    : mockup ? (/^approve/i.test(e.payload.answer)
-        ? (store.mockupApprovalNote(e.payload.answer)
-          ? `he approved your mockup with comments: build it with these changes folded in (no new mockup round). His comments: "${store.mockupApprovalNote(e.payload.answer)}"`
-          : "he approved your mockup: build it.")
-        : `he asked for mockup changes: "${e.payload.answer}"`)
+    : mockup ? describeMockupAnswer(e.payload.answer)
     : e.kind.startsWith("answered") ? "he answered your questions (see below; any still open he skipped, so use your judgement or the default)."
     : `he commented: "${e.payload.text}"`;
+}
+function describeMockupAnswer(answer: string) {
+  const a = store.parseMockupApproval(answer);
+  if (!a) return `he asked for mockup changes: "${answer}"`;
+  const what = a.variant ? `he approved variant ${a.variant} of your mockup: build that variant (not the others)` : "he approved your mockup: build it";
+  return a.note ? `${what}, with his comments folded in (no new mockup round). His comments: "${a.note}"` : `${what}.`;
 }
 const reasonOf = (e: { kind: string; payload: any }) =>
   e.kind === "lane_moved" ? `moved to ${e.payload.to}` : e.kind.startsWith("answered") ? "answers" : e.kind === "commented" ? "comment" : e.kind;

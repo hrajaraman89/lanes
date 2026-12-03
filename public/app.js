@@ -532,7 +532,9 @@ function yourMove(c) {
     ${videos.length ? `<div class="ym-videos">${videos.map((a) => `<video class="att-video" src="${fileURL(a)}" controls playsinline preload="metadata"></video>`).join("")}</div>` : ""}
     ${latestText ? `<div class="ym-latest"><span class="ym-label">Latest${latest ? ` · ${ago(latest.created_at)}` : ""}</span><div class="md">${latestHTML}</div></div>` : ""}
     ${mockups.map((q) => `<div class="ym-note">${esc(q.text)}</div><div class="ym-actions">
-        <button class="btn primary" data-mockup-approve="${q.id}">Approve mockup</button>
+        ${mockupVariants(q).length
+          ? mockupVariants(q).map((v) => `<button class="btn primary" data-mockup-approve="${q.id}" data-variant="${esc(v)}">Approve ${esc(v)}</button>`).join("")
+          : `<button class="btn primary" data-mockup-approve="${q.id}">Approve mockup</button>`}
         <button class="btn" data-mockup-approve-comments="${q.id}">Approve with comments…</button>
         <button class="btn" data-mockup-rework="${q.id}">Rework…</button></div>`).join("")}
     ${others.length ? `<div class="ym-note">Answer the open questions below. Unanswered ones take their default after ${c.question_default_hours ?? 12} h.</div>` : ""}
@@ -542,6 +544,9 @@ function yourMove(c) {
     </div>
   </section>`;
 }
+
+/** The variants a mockup question offers ("Approve variant B" choices), or [] for a single mockup. */
+const mockupVariants = (q) => (q.choices || []).filter((c) => /^approve variant /i.test(c)).map((c) => c.replace(/^approve variant /i, ""));
 
 function agentSection(c) {
   const a = c.agent;
@@ -877,8 +882,9 @@ $("#sheet").addEventListener("click", async (e) => {
   }
   const ma = t.closest("[data-mockup-approve]");
   if (ma) {
-    await api("POST", `/api/questions/${ma.dataset.mockupApprove}/answer`, { answer: "Approve" });
-    toast("Mockup approved");
+    const v = ma.dataset.variant;
+    await api("POST", `/api/questions/${ma.dataset.mockupApprove}/answer`, { answer: v ? `Approve variant ${v}` : "Approve" });
+    toast(v ? `Approved ${v}` : "Mockup approved");
     return refresh(state.card.id);
   }
   const mc = t.closest("[data-mockup-approve-comments]");

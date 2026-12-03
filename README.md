@@ -144,7 +144,7 @@ lanes wait [--project P] [--card ID] [--group KEY] [--kind K[,K]] [--since EVENT
 
 `--spec-file -` reads the spec from stdin. `--image` takes several files (`--image a.png b.png`) or can repeat. Lane names are case-insensitive but must be one of the project's lanes (the old names Evidence, On main and Shipping still resolve to Review, Approved and Approved). Default lanes: **Backlog, Ready, Building, Review, Approved, In Build, Shipped**. Change them per project with `lanes project add ffft --lanes "Backlog,Ready,Building,Done"`.
 
-`lanes ask` needs a default (`--default a`, or "(default: a)" in the text): ask only real product/UX choices. `lanes ask <card> "…" --mockup` asks Hari to Approve or Rework the attached HTML mockup; that one never defaults.
+`lanes ask` needs a default (`--default a`, or "(default: a)" in the text): ask only real product/UX choices. `lanes ask <card> "…" --mockup` asks Hari to Approve or Rework the attached HTML mockup (or Approve with comments); that one never defaults. Add `--variants A,B,C` when the mockup shows alternatives: he gets an "Approve A" / "Approve B" / … button per variant.
 
 ### Hari's gates
 

@@ -10,10 +10,10 @@ const agents = await import("../src/agents");
 
 const P = "mockcomments";
 let n = 0;
-function withMockup() {
+function withMockup(variants?: string[]) {
   const c = store.createCard({ project: P, title: `mockup card ${++n}` }, "human");
   store.updateCard(c.id, { lane: "Ready" }, "claude");
-  const q: any = store.ask(c.id, "Approve this mockup?", null, "claude", { kind: "mockup" });
+  const q: any = store.ask(c.id, "Approve this mockup?", null, "claude", { kind: "mockup", variants });
   return { id: c.id, qid: q.id };
 }
 
@@ -47,9 +47,40 @@ describe("answering a mockup with comments", () => {
     const ev = (answer: string) => ({ kind: "answered", actor: "human", payload: { kind: "mockup", answer } });
     expect(agents.describe(ev("Approve"))).toBe("he approved your mockup: build it.");
     const d = agents.describe(ev("Approve with comments: build variant B"));
-    expect(d).toContain("approved your mockup with comments");
+    expect(d).toContain("with his comments folded in");
     expect(d).toContain("build variant B");
     expect(d).toContain("no new mockup round");
     expect(agents.describe(ev("Rework: redo it"))).toContain("asked for mockup changes");
+  });
+});
+
+describe("mockup variants", () => {
+  test("--variants gives one 'Approve variant X' choice per variant plus Rework", () => {
+    const { id } = withMockup(["A", "B", "C"]);
+    const q = (store.getCardFull(id) as any).questions.find((x: any) => x.kind === "mockup")!;
+    expect(q.choices).toEqual(["Approve variant A", "Approve variant B", "Approve variant C", "Rework"]);
+    const plain = withMockup();
+    expect((store.getCardFull(plain.id) as any).questions.find((x: any) => x.kind === "mockup")!.choices).toEqual(["Approve", "Rework"]);
+  });
+
+  test("approving one variant unblocks Building; an unknown variant is refused", () => {
+    const { id, qid } = withMockup(["A", "B"]);
+    expect(() => store.answer(qid, "Approve variant Z", "human")).toThrow(/no variant "Z"/);
+    store.answer(qid, "Approve variant B", "human");
+    expect(store.getCard(id)!.open_mockups).toBe(0);
+    store.updateCard(id, { lane: "Building" }, "claude");
+  });
+
+  test("parseMockupApproval reads the variant and any notes", () => {
+    expect(store.parseMockupApproval("Approve variant B")).toEqual({ variant: "B", note: "" });
+    expect(store.parseMockupApproval("Approve variant B (compact): smaller header")).toEqual({ variant: "B (compact)", note: "smaller header" });
+    expect(store.parseMockupApproval("Approve")).toEqual({ variant: null, note: "" });
+    expect(store.parseMockupApproval("Rework: no")).toBeNull();
+  });
+
+  test("the resume prompt names the approved variant", () => {
+    const ev = (answer: string) => ({ kind: "answered", actor: "human", payload: { kind: "mockup", answer } });
+    expect(agents.describe(ev("Approve variant B"))).toBe("he approved variant B of your mockup: build that variant (not the others).");
+    expect(agents.describe(ev("Approve variant A: tighter spacing"))).toContain('His comments: "tighter spacing"');
   });
 });
