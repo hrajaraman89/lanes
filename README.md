@@ -138,6 +138,7 @@ lanes group start <key>               # one Lanes agent builds the whole group (
 
 lanes burst list [--project P] [--state open|consolidating|done] | get <id>
 lanes burst done <id> [--summary "…"] # the consolidation run's last step
+lanes burst settle <id>               # "Done sending": settle now instead of waiting out the window (also a button atop Backlog)
 
 lanes wait [--project P] [--card ID] [--group KEY] [--kind K[,K]] [--since EVENT_ID] [--timeout 3000s]
 ```

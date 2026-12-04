@@ -64,6 +64,8 @@ const HELP = `lanes: read and write the Lanes board (server at ${BASE})
 
   lanes burst list [--project P] [--state open|consolidating|done]   lanes burst get <id>
   lanes burst done <id> [--summary "…"]
+  lanes burst settle <id>
+      "Done sending": the burst settles now (no 10-min wait, no TestFlight-poll wait) and later cards start a new one.
       New Backlog cards from one sender within LANES_SETTLE_MIN (10) min of each other form a burst. Agents can't
       move them out of Backlog (409) until it settles and its consolidation run (merges, groups, fan-out) is done.
 
@@ -444,7 +446,10 @@ switch (cmd) {
     } else if (sub === "done") {
       const b = await req("POST", `/api/bursts/${pos[0] ?? die('usage: lanes burst done <id> [--summary "…"]')}/done`, { summary: str(flags.summary) });
       asJson ? console.log(JSON.stringify(b, null, 2)) : show(b);
-    } else die("usage: lanes burst list|get|done");
+    } else if (sub === "settle") {
+      const b = await req("POST", `/api/bursts/${pos[0] ?? die("usage: lanes burst settle <id>")}/settle`, {});
+      asJson ? console.log(JSON.stringify(b, null, 2)) : show(b);
+    } else die("usage: lanes burst list|get|done|settle");
     break;
   }
 

@@ -425,9 +425,21 @@ function renderBoard() {
   board.innerHTML = lanes
     .map((l) => `<section class="lane-col ${l === state.lane ? "current" : ""}" data-lane="${esc(l)}">
       <h2><span>${esc(l)}</span><span>${by[l].length}</span></h2>
+      ${/^backlog$/i.test(l) ? burstBarsHTML(by[l]) : ""}
       <div class="cards" data-lane="${esc(l)}">${by[l].map(cardHTML).join("") || `<div class="empty">Nothing in ${esc(l)}</div>`}</div>
     </section>`)
     .join("");
+}
+
+// Open bursts in Backlog: each waits out its settle window before the fan-in; "Done sending" settles it now.
+function burstBarsHTML(cards) {
+  const open = new Map();
+  for (const c of cards) if (c.burst_id && c.burst_state === "open") (open.get(c.burst_id) || open.set(c.burst_id, []).get(c.burst_id)).push(c);
+  return [...open].map(([id, cs]) => {
+    const t = new Date(cs[0].burst_settles_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    return `<div class="burstbar"><span class="bt">Burst ${id} · ${cs.length} card${cs.length > 1 ? "s" : ""} · fan-in at ${esc(t)}</span>
+      <button class="btn small" data-settle-burst="${id}">Done sending</button></div>`;
+  }).join("");
 }
 
 // lane picker + swipe between lanes on phones
@@ -445,6 +457,13 @@ $("#board").addEventListener("click", async (e) => {
   if (t.closest("[data-menu-close]")) { e.preventDefault(); state.menuFor = null; return renderBoard(); }
   const a = t.closest("[data-archive]");
   if (a) { e.preventDefault(); state.menuFor = null; if (await archiveFlow(Number(a.dataset.archive))) await loadBoard(); else renderBoard(); return; }
+  const sb = t.closest("[data-settle-burst]");
+  if (sb) {
+    e.preventDefault(); sb.disabled = true;
+    const b = await api("POST", `/api/bursts/${sb.dataset.settleBurst}/settle`, {}).catch(() => null);
+    if (b) toast(b.state === "open" ? `Settled; fan-in starts when triage ends${b.blocker ? ` (${b.blocker})` : ""}` : "Settled; consolidating now");
+    return loadBoard();
+  }
   const u = t.closest("[data-unarchive]");
   if (u) { e.preventDefault(); await api("POST", `/api/cards/${u.dataset.unarchive}/unarchive`, {}); toast("Back in Backlog"); return loadBoard(); }
 });
@@ -622,6 +641,7 @@ const KIND_TEXT = {
   archived: (p) => `<b>archived</b> the card${p.reason ? `: ${esc(p.reason)}` : ""}`,
   unarchived: (p) => `<b>unarchived</b> it to ${esc(p.to)}`,
   merged: (p) => p.into ? `merged into <a href="#/${encodeURIComponent(state.project?.key || "")}/${p.into}">#${p.into}</a> as a duplicate` : `merged in #${p.from} (“${esc(p.title)}”)${p.attachments?.length ? ` with ${p.attachments.length} file${p.attachments.length > 1 ? "s" : ""}` : ""}`,
+  burst_settled: (p) => `marked burst ${esc(p.burst)} done sending`,
   burst_closed: (p) => `burst ${esc(p.burst)} settled; consolidating ${(p.cards || []).map((c) => "#" + c).join(" ")}`,
   burst_done: (p) => `burst ${esc(p.burst)} consolidated${p.summary ? `: <span class="txt">${esc(p.summary)}</span>` : ""}`,
   feedback_resolved: (p) => `resolved this TestFlight feedback in build <b>${esc(p.build)}</b>`,

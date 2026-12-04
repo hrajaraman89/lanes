@@ -94,6 +94,32 @@ describe("settle window", () => {
   });
 });
 
+describe("done sending", () => {
+  test("settles now: skips the window and the TestFlight-poll wait, closes once triage ends, takes no new cards", async () => {
+    setPoll(null);
+    const a = await tf(T0, "done@x"), b = await tf(T0 + MIN, "done@x");
+    const id = a.burst_id!;
+    const now = T0 + 2 * MIN; // well before the 10-min window would end
+    const s = store.settleBurstNow(id, "human", now);
+    expect(s.settles_at).toBe(iso(now));
+    expect(s.settled_by).toBe("human");
+    // No TestFlight poll needed; a card still triaging keeps it open.
+    expect(store.burstBlocker(store.getBurst(id)!, now)).toMatch(/triage still running/);
+    expect(agents.checkBursts(now)).toEqual([]);
+    // Feedback sent after "done sending" starts a new burst.
+    const c = await tf(T0 + 3 * MIN, "done@x");
+    expect(c.burst_id).not.toBe(id);
+    expect(store.getBurst(id)!.cards).toEqual([a.id, b.id]);
+    triage(a.id); triage(b.id);
+    expect(agents.checkBursts(now).map((x) => x.id)).toEqual([id]);
+    expect(store.getBurst(id)!.state).toBe("consolidating");
+    expect(burstRuns(id)).toEqual([{ state: "queued", reason: "consolidate" }]);
+    // Only an open burst can be settled.
+    expect(err(() => store.settleBurstNow(id, "human", now))?.status).toBe(409);
+    expect(err(() => store.settleBurstNow(999_999, "human", now))?.status).toBe(404);
+  });
+});
+
 describe("forward moves during a burst", () => {
   test("agents get 409 while open; Hari is never blocked; only the consolidation run moves its cards", async () => {
     const a = await tf(T0, "gate@x"), h = await tf(T0 + MIN, "gate@x");

@@ -68,6 +68,10 @@ a { color: var(--accent); }
 .lane-col.current { display: block; }
 .lane-col h2 { display: none; }
 .cards { display: flex; flex-direction: column; gap: 8px; min-height: 40px; }
+.burstbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0 0 8px; padding: 8px 10px;
+  border: 1px dashed var(--line); border-radius: var(--radius); background: var(--panel); font-size: 13px; color: var(--muted); }
+.burstbar .bt { min-width: 0; }
+.burstbar .btn { flex: none; }
 .empty { color: var(--muted); padding: 24px 4px; text-align: center; font-size: 14px; }
 
 .card {

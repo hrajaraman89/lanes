@@ -297,6 +297,13 @@ async function api(req: Request, url: URL): Promise<Response> {
     if (!b) throw new store.HttpError(404, "burst not found");
     return json({ ...b, blocker: b.state === "open" ? store.burstBlocker(b) : null });
   }
+  if ((r = p.match(/^\/api\/bursts\/(\d+)\/settle$/)) && m === "POST") {
+    // "Done sending": settle now and close it on the spot if nothing else (a card still triaging) holds it open.
+    store.settleBurstNow(Number(r[1]), actor);
+    agents.checkBursts();
+    const b = store.getBurst(Number(r[1]))!;
+    return json({ ...b, blocker: b.state === "open" ? store.burstBlocker(b) : null });
+  }
   if ((r = p.match(/^\/api\/bursts\/(\d+)\/done$/)) && m === "POST") {
     const b = await req.json().catch(() => ({}));
     return json(store.finishBurst(Number(r[1]), b.summary ? String(b.summary) : null, actor));

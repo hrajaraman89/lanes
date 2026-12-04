@@ -163,6 +163,7 @@ CREATE TABLE IF NOT EXISTS bursts (
 );
 CREATE INDEX IF NOT EXISTS idx_bursts_open ON bursts(project_id, source, state);
 `);
+addColumn("bursts", "settled_by", "TEXT");          // set when someone said "done sending": settles now, no TestFlight-poll wait, takes no new cards
 db.exec(`
 CREATE TABLE IF NOT EXISTS card_groups (
   id INTEGER PRIMARY KEY,
@@ -1046,7 +1047,7 @@ export const SETTLE_MIN = Number(process.env.LANES_SETTLE_MIN ?? 10);
 export type Burst = {
   id: number; project_id: number; project_key: string; source: string; cards: number[]; first_at: string; last_at: string;
   settles_at: string; state: "open" | "consolidating" | "done"; summary: string | null; created_at: string;
-  closed_at: string | null; done_at: string | null;
+  closed_at: string | null; done_at: string | null; settled_by: Actor | null;
 };
 const rowToBurst = (r: any): Burst => ({ ...r, cards: JSON.parse(r.cards || "[]") });
 
@@ -1086,7 +1087,7 @@ export function assignBurst(cardId: number): Burst {
   const t = Date.parse(at);
   const win = SETTLE_MIN * 60_000;
   return db.transaction(() => {
-    const open = db.query("SELECT * FROM bursts WHERE project_id = ? AND source = ? AND state = 'open' ORDER BY id DESC").all(c.project_id, source) as any[];
+    const open = db.query("SELECT * FROM bursts WHERE project_id = ? AND source = ? AND state = 'open' AND settled_by IS NULL ORDER BY id DESC").all(c.project_id, source) as any[];
     const b = open.find((r) => t <= Date.parse(r.last_at) + win && t >= Date.parse(r.first_at) - win);
     let id: number;
     if (b) {
@@ -1124,7 +1125,7 @@ export function burstBlocker(b: Burst, nowMs = Date.now()): string | null {
   if (nowMs < Date.parse(b.settles_at)) return `settles at ${b.settles_at}`;
   const p = getProject(b.project_id)!;
   const tf = (p.meta as any).testflight;
-  if (b.source.startsWith("testflight:") && tf) {
+  if (b.source.startsWith("testflight:") && tf && !b.settled_by) {
     const polled = tf.last_ok_poll_at as string | undefined;
     if (!polled || Date.parse(polled) < Date.parse(b.settles_at)) return "waiting for a TestFlight poll after it settles";
   }
@@ -1153,6 +1154,22 @@ export function closeDueBursts(nowMs = Date.now()): Burst[] {
     out.push(getBurst(b.id)!);
   }
   return out;
+}
+
+/**
+ * "Done sending": the sender says the burst is complete, so it settles now instead of after SETTLE_MIN of quiet.
+ * It also skips the wait for a TestFlight poll and takes no more cards (later feedback starts a new burst). Cards
+ * still being triaged keep it open until their triage ends: consolidation needs their triage. The caller runs
+ * checkBursts so it closes right away when nothing else blocks it.
+ */
+export function settleBurstNow(id: number, actor: Actor, nowMs = Date.now()): Burst {
+  const b = getBurst(id);
+  if (!b) throw new HttpError(404, `burst ${id} not found`);
+  if (b.state !== "open") throw new HttpError(409, `burst ${id} is already ${b.state}`);
+  const at = new Date(nowMs).toISOString();
+  db.query("UPDATE bursts SET settles_at = ?, settled_by = ? WHERE id = ?").run(at, actor, id);
+  for (const c of b.cards) if (getCard(c)) addEvent(c, "burst_settled", actor, { burst: id });
+  return getBurst(id)!;
 }
 
 /** The consolidation run (or Lanes, when the run ends) marks the burst done. */
