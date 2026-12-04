@@ -684,6 +684,86 @@ export function shipToolCards(toolRepo = TOOL_REPO): { id: number; sha: string }
   return shipped;
 }
 
+// ---------- Server-only cards: shipped when their worker deploy is live (card #117) ----------
+/** The sha and worker version in an "On main (<sha>), worker live (<version>)" status, else null. */
+export function workerLive(status: string | null | undefined): { sha: string; version: string } | null {
+  const m = (status ?? "").match(/^On main \(([0-9a-f]{7,40})\),\s*worker live \(([^)\s]+)\)/i);
+  return m ? { sha: m[1], version: m[2] } : null;
+}
+
+/** Paths no app build compiles or bundles. A server-only change touches only these. */
+const NON_APP_PATHS = [/^cloudflare\//, /^tasks\//, /^docs-for-md\//, /^docs\//, /^scripts\//, /^\.claude\//, /^\.github\//, /^[^/]+\.(md|txt)$/, /^\.gitignore$/];
+export const isNonAppPath = (f: string) => NON_APP_PATHS.some((r) => r.test(f));
+
+const lastFetch = new Map<string, number>();
+/**
+ * Why a worker-live card can't skip TestFlight, or null when it can: its sha must be on the project repo's
+ * origin/main, and its landing (the sha itself plus every earlier "#<card id> …" commit up to it) must touch
+ * only non-app paths. A mislabelled card fails here and ships with a TestFlight build like any other.
+ */
+export function serverOnlyWhy(repo: string, cardId: number, sha: string): string | null {
+  const run = (...a: string[]) => Bun.spawnSync(["git", "-C", repo, ...a], { timeout: 10_000 });
+  const onMain = () => run("merge-base", "--is-ancestor", sha, "origin/main").success;
+  if (!onMain()) {
+    // Fetch at most every 5 min per repo, so a stuck card doesn't hit the network every tick.
+    if (Date.now() - (lastFetch.get(repo) ?? 0) > 5 * 60_000) { lastFetch.set(repo, Date.now()); run("fetch", "-q", "origin"); }
+    if (!onMain()) return `${sha} isn't on origin/main`;
+  }
+  const full = run("rev-parse", `${sha}^{commit}`).stdout.toString().trim();
+  const log = run("log", "-n", "200", "--format=%H %s", sha);
+  if (!full || !log.success) return `can't read the history of ${sha}`;
+  const commits = log.stdout.toString().split("\n").filter(Boolean).map((l) => {
+    const i = l.indexOf(" ");
+    return { h: l.slice(0, i), s: l.slice(i + 1) };
+  }).filter((c) => c.h === full || c.s.startsWith(`#${cardId} `)).map((c) => c.h);
+  const app = new Set<string>();
+  for (const h of commits) {
+    const d = run("diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--root", h);
+    if (!d.success) return `can't list the files ${h.slice(0, 8)} changed`;
+    for (const f of d.stdout.toString().split("\n").filter(Boolean)) if (!isNonAppPath(f)) app.add(f);
+  }
+  if (app.size) return `the landing touches app paths (${[...app].slice(0, 3).join(", ")}${app.size > 3 ? ", …" : ""})`;
+  return null;
+}
+
+const workerSkipLogged = new Map<number, string>();
+/**
+ * Approved cards whose server-only change is live on the worker ("On main (<sha>), worker live (<version>)")
+ * close to Shipped on their own; no TestFlight build is needed (card #117, like shipToolCards for #108).
+ * A card failing serverOnlyWhy stays in Approved and ships with the next TestFlight build; the reason is logged
+ * once (console and a system event). Recorded as actor=system. Runs every agent tick.
+ */
+export function shipWorkerCards(): { id: number; sha: string; version: string }[] {
+  const shipped: { id: number; sha: string; version: string }[] = [];
+  for (const p of listProjects()) {
+    const ap = laneIdx(p, APPROVED);
+    if (ap < 0 || !p.repo_path) continue;
+    const last = p.lanes[p.lanes.length - 1];
+    for (const c of listCards({ project: p.key, lane: p.lanes[ap] })) {
+      const w = workerLive(c.status);
+      if (!w) continue;
+      const why = serverOnlyWhy(p.repo_path, c.id, w.sha);
+      if (why) {
+        if (workerSkipLogged.get(c.id) !== why) {
+          workerSkipLogged.set(c.id, why);
+          console.log(`worker card #${c.id} not shipped: ${why}; it ships with the next TestFlight build`);
+          addEvent(c.id, "worker_ship_skipped", "system", { sha: w.sha, version: w.version, why });
+        }
+        continue;
+      }
+      db.transaction(() => {
+        db.query("UPDATE cards SET lane = ?, status = ?, position = (SELECT COALESCE(MAX(position), 0) + 1 FROM cards), updated_at = ? WHERE id = ?")
+          .run(last, `Live on the worker (${w.version}), ${w.sha}; server-only change, no TestFlight build needed.`, now(), c.id);
+        addEvent(c.id, "lane_moved", "system", { from: c.lane, to: last, title: c.title, via: "worker" });
+        addEvent(c.id, "shipped", "system", { build: `worker ${w.version}`, sha: w.sha });
+      })();
+      workerSkipLogged.delete(c.id);
+      shipped.push({ id: c.id, sha: w.sha, version: w.version });
+    }
+  }
+  return shipped;
+}
+
 // ---------- TestFlight feedback cards: resolved once the fix is in an uploaded build ----------
 /** The App Store Connect submission behind a card the TestFlight import made (key tf-shot-<id> / tf-crash-<id>). */
 export function feedbackOf(key: string | null | undefined): { id: string; type: "betaFeedbackScreenshotSubmissions" | "betaFeedbackCrashSubmissions" } | null {
@@ -749,6 +829,12 @@ function runBuildHook(
     const cs = landedSha(c);
     if (!cs) { kept.push({ id: c.id, title: c.title, lane, why: "not on main yet (status has no \"On main (<sha>)\")" }); continue; }
     if (!inBuild(cs)) { kept.push({ id: c.id, title: c.title, lane, why: `${cs} isn't in this build` }); continue; }
+    // A server-only Approved card ships via shipWorkerCards, not with this build (card #117).
+    const w = isLane(p, lane, APPROVED) ? workerLive(c.status) : null;
+    if (w && !serverOnlyWhy(p.repo_path!, c.id, w.sha)) {
+      kept.push({ id: c.id, title: c.title, lane, why: `server-only, live on the worker (${w.version}); no TestFlight build needed` });
+      continue;
+    }
     db.transaction(() => {
       db.query("UPDATE cards SET lane = ?, status = ?, position = (SELECT COALESCE(MAX(position), 0) + 1 FROM cards), updated_at = ? WHERE id = ?")
         .run(to, st, now(), c.id);

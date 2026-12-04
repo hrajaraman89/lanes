@@ -777,6 +777,8 @@ export function tick() {
     try { reconcileReady(); } catch (e) { console.error("reconcile:", e); }
     // 2a'. Approved cards whose change landed in the Lanes repo close to Shipped (no TestFlight build carries them).
     try { const s = store.shipToolCards(); if (s.length) console.log("lanes-tool cards shipped", s); } catch (e) { console.error("tool cards:", e); }
+    // 2a''. Approved server-only cards whose worker deploy is live close to Shipped (no app change to build).
+    try { const s = store.shipWorkerCards(); if (s.length) console.log("worker cards shipped", s); } catch (e) { console.error("worker cards:", e); }
     // 2b. Bursts that settled (time passed, a TestFlight poll since, triage over) get their consolidation run.
     try { checkBursts(); } catch (e) { console.error("bursts:", e); }
     // 3. Start queued runs up to the limit.
